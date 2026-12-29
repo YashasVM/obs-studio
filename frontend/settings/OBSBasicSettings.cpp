@@ -3528,6 +3528,19 @@ obs_data_t *BuildLowResourceEncoderSettings(const char *newEncoderId, obs_data_t
 	return newSettings;
 }
 
+void ApplyMatchingLowResourceEncoderUpdates(const char *encoderId, obs_data_t *settings, uint64_t simpleBitrate,
+					    const char *overridePreset)
+{
+	OBSDataAutoRelease defaults = obs_encoder_defaults(encoderId);
+	const bool encoderUsesBitrate = !defaults || obs_data_has_default_value(defaults, "bitrate");
+	if (encoderUsesBitrate && simpleBitrate >= 50 && simpleBitrate <= 10000000) {
+		obs_data_set_int(settings, "bitrate", (long long)simpleBitrate);
+	}
+	if (overridePreset && *overridePreset) {
+		obs_data_set_string(settings, "preset", overridePreset);
+	}
+}
+
 void ApplySimpleLowResourceEncoder(config_t *cfg, const char *targetSimpleEncoder, const char *overridePreset)
 {
 	const char *prevEncoder = config_get_string(cfg, "SimpleOutput", "StreamEncoder");
@@ -3621,8 +3634,9 @@ void OBSBasicSettings::OfferLowResourceDefaults()
 	const auto applyAdvancedEncoder = [&](const char *targetEncoderId, const char *overridePreset) {
 		const char *prevAdvEncoder = config_get_string(main->Config(), "AdvOut", "Encoder");
 		const bool switchingFromSimple = !isAdvancedMode;
-		const bool encoderChanged = switchingFromSimple || !prevAdvEncoder ||
-					    strcmp(prevAdvEncoder, targetEncoderId) != 0;
+		const bool advEncoderMatches = prevAdvEncoder && strcmp(prevAdvEncoder, targetEncoderId) == 0;
+		const uint64_t simpleBitrate =
+			switchingFromSimple ? config_get_uint(main->Config(), "SimpleOutput", "VBitrate") : 0;
 
 		config_set_string(main->Config(), "Output", "Mode", "Advanced");
 		config_set_string(main->Config(), "AdvOut", "Encoder", targetEncoderId);
@@ -3630,8 +3644,9 @@ void OBSBasicSettings::OfferLowResourceDefaults()
 		const OBSProfile &currentProfile = main->GetCurrentProfile();
 		const std::filesystem::path encPath = currentProfile.path / "streamEncoder.json";
 
-		if (!encoderChanged) {
-			if (!overridePreset || !*overridePreset) {
+		if (advEncoderMatches) {
+			const bool hasPreset = overridePreset && *overridePreset;
+			if (!switchingFromSimple && !hasPreset) {
 				return;
 			}
 			OBSDataAutoRelease encSettings =
@@ -3639,9 +3654,10 @@ void OBSBasicSettings::OfferLowResourceDefaults()
 			if (!encSettings) {
 				encSettings = obs_data_create();
 			}
-			obs_data_set_string(encSettings, "preset", overridePreset);
+			ApplyMatchingLowResourceEncoderUpdates(targetEncoderId, encSettings, simpleBitrate,
+							       overridePreset);
 			if (!obs_data_save_json_safe(encSettings, encPath.u8string().c_str(), "tmp", "bak")) {
-				blog(LOG_WARNING, "Failed to save %s preset to streamEncoder.json", overridePreset);
+				blog(LOG_WARNING, "Failed to save %s settings to streamEncoder.json", targetEncoderId);
 			}
 			return;
 		}
@@ -3649,11 +3665,9 @@ void OBSBasicSettings::OfferLowResourceDefaults()
 		OBSDataAutoRelease oldSettings =
 			switchingFromSimple ? nullptr
 					    : obs_data_create_from_json_file_safe(encPath.u8string().c_str(), "bak");
-		const uint64_t fallbackBitrate =
-			switchingFromSimple ? config_get_uint(main->Config(), "SimpleOutput", "VBitrate") : 0;
 
 		OBSDataAutoRelease newSettings =
-			BuildLowResourceEncoderSettings(targetEncoderId, oldSettings, fallbackBitrate, overridePreset);
+			BuildLowResourceEncoderSettings(targetEncoderId, oldSettings, simpleBitrate, overridePreset);
 		if (!obs_data_save_json_safe(newSettings, encPath.u8string().c_str(), "tmp", "bak")) {
 			blog(LOG_WARNING, "Failed to save %s defaults to streamEncoder.json", targetEncoderId);
 		}
