@@ -67,7 +67,31 @@ private:
 	gs_vertbuffer_t *rectFill = nullptr;
 	gs_vertbuffer_t *circleFill = nullptr;
 	gs_effect_t *solidEffect = nullptr;
+	gs_eparam_t *solidColorParam = nullptr;
+	gs_technique_t *solidTech = nullptr;
 	gs_effect_t *stripedLineEffect = nullptr;
+	gs_eparam_t *stripedLineColorParam = nullptr;
+	gs_eparam_t *stripedLineSizeParam = nullptr;
+	gs_eparam_t *stripedLineCountInvParam = nullptr;
+	gs_effect_t *repeatEffect = nullptr;
+	gs_eparam_t *repeatImageParam = nullptr;
+	gs_eparam_t *repeatScaleParam = nullptr;
+
+	/* Cached accessibility colors: written on GUI thread under selectMutex,
+	 * snapshotted into render* copies once per frame on graphics thread. */
+	vec4 selectionColor{};
+	vec4 cropColor{};
+	vec4 hoverColor{};
+	vec4 renderSelectionColor{};
+	vec4 renderCropColor{};
+	vec4 renderHoverColor{};
+
+	/* Graphics-thread-only per-frame scratch state */
+	std::vector<obs_sceneitem_t *> renderHoveredItems;
+	OBSSceneItem renderSingleSelectedItem;
+	size_t renderSelectedCount = 0;
+	int renderGroupDepth = 0;
+	bool renderCollectSingleSelected = false;
 
 	vec2 startPos;
 	vec2 mousePos;
@@ -137,6 +161,7 @@ public:
 	~OBSBasicPreview();
 
 	void Init();
+	void UpdateAccessibilityColors();
 
 	static OBSBasicPreview *Get();
 
@@ -151,7 +176,7 @@ public:
 	virtual void leaveEvent(QEvent *event) override;
 
 	void DrawOverflow();
-	void DrawSceneEditing();
+	void DrawSceneEditing(bool collectSingleSelected = false);
 
 	inline void SetLocked(bool newLockedVal) { locked = newLockedVal; }
 	inline void ToggleLocked() { locked = !locked; }

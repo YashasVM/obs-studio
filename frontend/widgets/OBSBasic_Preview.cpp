@@ -73,6 +73,12 @@ void OBSBasic::InitPrimitives()
 	circle = gs_render_save();
 
 	InitSafeAreas(&actionSafeMargin, &graphicsSafeMargin, &fourByThreeSafeMargin, &leftLine, &topLine, &rightLine);
+
+	backdropSolidEffect = obs_get_base_effect(OBS_EFFECT_SOLID);
+	if (backdropSolidEffect) {
+		backdropSolidColorParam = gs_effect_get_param_by_name(backdropSolidEffect, "color");
+		backdropSolidTech = gs_effect_get_technique(backdropSolidEffect, "Solid");
+	}
 	obs_leave_graphics();
 }
 
@@ -97,22 +103,18 @@ void OBSBasic::UpdatePreviewScalingMenu()
 
 void OBSBasic::DrawBackdrop(float cx, float cy)
 {
-	if (!box) {
+	if (!box || !backdropSolidTech || !backdropSolidColorParam) {
 		return;
 	}
 
 	GS_DEBUG_MARKER_BEGIN(GS_DEBUG_COLOR_DEFAULT, "DrawBackdrop");
 
-	gs_effect_t *solid = obs_get_base_effect(OBS_EFFECT_SOLID);
-	gs_eparam_t *color = gs_effect_get_param_by_name(solid, "color");
-	gs_technique_t *tech = gs_effect_get_technique(solid, "Solid");
-
 	vec4 colorVal;
 	vec4_set(&colorVal, 0.0f, 0.0f, 0.0f, 1.0f);
-	gs_effect_set_vec4(color, &colorVal);
+	gs_effect_set_vec4(backdropSolidColorParam, &colorVal);
 
-	gs_technique_begin(tech);
-	gs_technique_begin_pass(tech, 0);
+	gs_technique_begin(backdropSolidTech);
+	gs_technique_begin_pass(backdropSolidTech, 0);
 	gs_matrix_push();
 	gs_matrix_identity();
 	gs_matrix_scale3f(float(cx), float(cy), 1.0f);
@@ -122,8 +124,8 @@ void OBSBasic::DrawBackdrop(float cx, float cy)
 	gs_draw(GS_TRISTRIP, 0, 0);
 
 	gs_matrix_pop();
-	gs_technique_end_pass(tech);
-	gs_technique_end(tech);
+	gs_technique_end_pass(backdropSolidTech);
+	gs_technique_end(backdropSolidTech);
 
 	gs_load_vertexbuffer(nullptr);
 
@@ -190,7 +192,7 @@ void OBSBasic::RenderMain(void *data, uint32_t, uint32_t)
 		RenderSafeAreas(window->rightLine, targetCX, targetCY);
 	}
 
-	window->ui->preview->DrawSceneEditing();
+	window->ui->preview->DrawSceneEditing(window->drawSpacingHelpers);
 
 	if (window->drawSpacingHelpers) {
 		window->ui->preview->DrawSpacingHelpers();
@@ -252,7 +254,7 @@ void OBSBasic::on_previewDisabledWidget_customContextMenuRequested()
 
 	QAction *action = popup.addAction(QTStr("Basic.Main.PreviewConextMenu.Enable"), this, &OBSBasic::TogglePreview);
 	action->setCheckable(true);
-	action->setChecked(obs_display_enabled(ui->preview->GetDisplay()));
+	action->setChecked(ui->preview->IsDisplayEnabled());
 
 	previewProjectorMain = new QMenu(QTStr("Projector.Open.Preview"));
 	AddProjectorMenuMonitors(previewProjectorMain, this, &OBSBasic::OpenPreviewProjector);
@@ -265,7 +267,7 @@ void OBSBasic::on_previewDisabledWidget_customContextMenuRequested()
 
 void OBSBasic::EnablePreviewDisplay(bool enable)
 {
-	obs_display_set_enabled(ui->preview->GetDisplay(), enable);
+	ui->preview->SetDisplayEnabled(enable);
 	ui->previewContainer->setVisible(enable);
 	ui->previewDisabledWidget->setVisible(!enable);
 }

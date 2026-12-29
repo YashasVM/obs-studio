@@ -7,6 +7,7 @@
 #include <obs-nix-platform.h>
 #endif
 
+#include <QEvent>
 #include <QWindow>
 #ifdef ENABLE_WAYLAND
 #include <QApplication>
@@ -75,6 +76,8 @@ OBSQTDisplay::OBSQTDisplay(QWidget *parent, Qt::WindowFlags flags) : QWidget(par
 		if (!visible) {
 #if !defined(_WIN32) && !defined(__APPLE__)
 			display = nullptr;
+#else
+			UpdateDisplayVisibility();
 #endif
 			return;
 		}
@@ -84,6 +87,7 @@ OBSQTDisplay::OBSQTDisplay(QWidget *parent, Qt::WindowFlags flags) : QWidget(par
 		} else {
 			QSize size = GetPixelSize(this);
 			obs_display_resize(display, size.width(), size.height());
+			UpdateDisplayVisibility();
 		}
 	};
 
@@ -98,6 +102,53 @@ OBSQTDisplay::OBSQTDisplay(QWidget *parent, Qt::WindowFlags flags) : QWidget(par
 	connect(windowHandle(), &QWindow::screenChanged, this, screenChanged);
 
 	windowHandle()->installEventFilter(new SurfaceEventFilter(this));
+}
+
+OBSQTDisplay::~OBSQTDisplay()
+{
+	if (watchedWindow) {
+		watchedWindow->removeEventFilter(this);
+	}
+	display = nullptr;
+}
+
+void OBSQTDisplay::WatchTopLevelWindow()
+{
+	QWidget *top = window();
+	if (top == this) {
+		top = nullptr;
+	}
+	if (top == watchedWindow) {
+		return;
+	}
+	if (watchedWindow) {
+		watchedWindow->removeEventFilter(this);
+	}
+	watchedWindow = top;
+	if (watchedWindow) {
+		watchedWindow->installEventFilter(this);
+	}
+}
+
+bool OBSQTDisplay::IsDisplaySurfaceVisible() const
+{
+	QWidget *top = window();
+	QWindow *handle = windowHandle();
+	return isVisible() && top && top->isVisible() && !top->isMinimized() && handle && handle->isExposed();
+}
+
+void OBSQTDisplay::SetDisplayEnabled(bool enable)
+{
+	displayEnabled = enable;
+	UpdateDisplayVisibility();
+}
+
+void OBSQTDisplay::UpdateDisplayVisibility()
+{
+	if (!display) {
+		return;
+	}
+	obs_display_set_enabled(display, displayEnabled && IsDisplaySurfaceVisible());
 }
 
 QColor OBSQTDisplay::GetDisplayBackgroundColor() const
@@ -147,8 +198,54 @@ void OBSQTDisplay::CreateDisplay()
 	}
 
 	display = obs_display_create(&info, backgroundColor);
+	UpdateDisplayVisibility();
 
 	emit DisplayCreated(this);
+}
+
+void OBSQTDisplay::showEvent(QShowEvent *event)
+{
+	QWidget::showEvent(event);
+	WatchTopLevelWindow();
+	UpdateDisplayVisibility();
+}
+
+void OBSQTDisplay::hideEvent(QHideEvent *event)
+{
+	QWidget::hideEvent(event);
+	UpdateDisplayVisibility();
+}
+
+void OBSQTDisplay::changeEvent(QEvent *event)
+{
+	QWidget::changeEvent(event);
+	switch (event->type()) {
+	case QEvent::ParentChange:
+		WatchTopLevelWindow();
+		UpdateDisplayVisibility();
+		break;
+	case QEvent::WindowStateChange:
+		UpdateDisplayVisibility();
+		break;
+	default:
+		break;
+	}
+}
+
+bool OBSQTDisplay::eventFilter(QObject *obj, QEvent *event)
+{
+	if (obj == watchedWindow) {
+		switch (event->type()) {
+		case QEvent::WindowStateChange:
+		case QEvent::Show:
+		case QEvent::Hide:
+			UpdateDisplayVisibility();
+			break;
+		default:
+			break;
+		}
+	}
+	return QWidget::eventFilter(obj, event);
 }
 
 void OBSQTDisplay::paintEvent(QPaintEvent *event)

@@ -4,22 +4,88 @@
 #include <QEvent>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QSet>
 #include <QStyleOption>
 #include <QTimer>
+
+#include <functional>
 
 #include "moc_VolumeMeter.cpp"
 
 QPointer<QTimer> VolumeMeter::updateTimer = nullptr;
+QList<VolumeMeter *> VolumeMeter::meters;
+std::atomic<bool> VolumeMeter::fastTimerRunning{false};
 
 namespace {
 constexpr int INDICATOR_THICKNESS = 3;
 constexpr int CLIP_FLASH_DURATION_MS = 1000;
 constexpr int TICK_SIZE = 2;
 constexpr int TICK_DB_INTERVAL = 6;
+constexpr int FAST_METER_INTERVAL_MS = 16;
+constexpr int IDLE_CHECK_INTERVAL_MS = 500;
 
 constexpr const char *TICK_LABEL_TOKEN = "-88";
 constexpr float TICK_LABEL_HEIGHT_SCALE_FACTOR = 0.8f;
+
+class MeterWindowWatcher : public QObject {
+public:
+	explicit MeterWindowWatcher(QObject *parent = nullptr) : QObject(parent) {}
+
+	void watch(QWidget *topLevel, std::function<void()> callback)
+	{
+		onVisibilityChanged = std::move(callback);
+		if (!topLevel || watched.contains(topLevel)) {
+			return;
+		}
+		watched.insert(topLevel);
+		topLevel->installEventFilter(this);
+		connect(topLevel, &QObject::destroyed, this,
+			[this, topLevel]() { watched.remove(topLevel); });
+	}
+
+protected:
+	bool eventFilter(QObject *obj, QEvent *event) override
+	{
+		switch (event->type()) {
+		case QEvent::WindowStateChange:
+		case QEvent::Show:
+		case QEvent::Hide:
+			if (onVisibilityChanged) {
+				onVisibilityChanged();
+			}
+			break;
+		default:
+			break;
+		}
+		return QObject::eventFilter(obj, event);
+	}
+
+private:
+	QSet<QWidget *> watched;
+	std::function<void()> onVisibilityChanged;
+};
+
+QPointer<MeterWindowWatcher> windowWatcher = nullptr;
 } // namespace
+
+bool VolumeMeter::DrawnState::operator==(const DrawnState &other) const
+{
+	if (!valid || !other.valid || idle != other.idle || clipping != other.clipping ||
+	    disabledColors != other.disabledColors || vertical != other.vertical ||
+	    meterLength != other.meterLength || displayChannels != other.displayChannels) {
+		return false;
+	}
+
+	for (int ch = 0; ch < displayChannels; ch++) {
+		if (peakPos[ch] != other.peakPos[ch] || peakHoldPos[ch] != other.peakHoldPos[ch] ||
+		    magnitudePos[ch] != other.magnitudePos[ch] ||
+		    inputPeakBucket[ch] != other.inputPeakBucket[ch]) {
+			return false;
+		}
+	}
+
+	return true;
+}
 
 static inline QColor color_from_int(long long val)
 {
@@ -332,33 +398,140 @@ VolumeMeter::VolumeMeter(QWidget *parent, obs_source_t *source)
 	if (!updateTimer) {
 		updateTimer = new QTimer(qApp);
 		updateTimer->setTimerType(Qt::PreciseTimer);
-		updateTimer->start(16);
+		connect(updateTimer, &QTimer::timeout, qApp, &VolumeMeter::onSharedTimerTick);
 	}
 
-	connect(updateTimer, &QTimer::timeout, this, [this]() {
-		if (needLayoutChange()) {
-			doLayout();
-			update();
-		} else {
-			update(getBarRect());
-		}
-	});
+	meters.append(this);
 
 	connect(App(), &OBSApp::StyleChanged, this, [this]() {
 		updateTickLabelTokenSize();
 		updateBackgroundCache(true);
 		doLayout();
+		invalidateDrawnState();
+		update();
 	});
 
 	style()->polish(this);
 	updateTickLabelTokenSize();
 	doLayout();
+	updateEffectiveVisibility();
+	updateSharedTimer();
 }
 
 VolumeMeter::~VolumeMeter()
 {
 	obs_volmeter_remove_callback(obsVolumeMeter, obsVolMeterChanged, this);
 	obs_volmeter_detach_source(obsVolumeMeter);
+
+	meters.removeOne(this);
+	updateSharedTimer();
+}
+
+void VolumeMeter::watchTopLevelWindow(QWidget *topLevel)
+{
+	if (!topLevel) {
+		return;
+	}
+	if (!windowWatcher) {
+		windowWatcher = new MeterWindowWatcher(qApp);
+	}
+	windowWatcher->watch(topLevel, &VolumeMeter::refreshAllVisibility);
+}
+
+void VolumeMeter::refreshAllVisibility()
+{
+	for (VolumeMeter *meter : meters) {
+		meter->updateEffectiveVisibility();
+	}
+	updateSharedTimer();
+}
+
+void VolumeMeter::updateEffectiveVisibility()
+{
+	QWidget *top = window();
+	if (top) {
+		watchTopLevelWindow(top);
+	}
+	bool visible = isVisible() && top && top->isVisible() && !top->isMinimized();
+	bool wasVisible = effectivelyVisible.exchange(visible, std::memory_order_relaxed);
+	if (visible && !wasVisible) {
+		invalidateDrawnState();
+		update();
+	}
+}
+
+void VolumeMeter::invalidateDrawnState()
+{
+	lastDrawnState.valid = false;
+}
+
+void VolumeMeter::updateSharedTimer()
+{
+	if (!updateTimer) {
+		fastTimerRunning.store(false, std::memory_order_release);
+		return;
+	}
+
+	bool anyVisible = false;
+	bool anyFast = false;
+	bool anyNonIdle = false;
+
+	for (VolumeMeter *meter : meters) {
+		if (!meter->effectivelyVisible.load(std::memory_order_relaxed)) {
+			continue;
+		}
+		anyVisible = true;
+		if (meter->hasActiveBars || meter->clipping || !meter->lastDrawnState.valid) {
+			anyFast = true;
+			break;
+		}
+		if (!meter->isIdleState) {
+			anyNonIdle = true;
+		}
+	}
+
+	if (!anyVisible || (!anyFast && !anyNonIdle)) {
+		if (updateTimer->isActive()) {
+			updateTimer->stop();
+		}
+		fastTimerRunning.store(false, std::memory_order_release);
+	} else if (anyFast) {
+		if (!updateTimer->isActive() || updateTimer->interval() != FAST_METER_INTERVAL_MS ||
+		    updateTimer->timerType() != Qt::PreciseTimer) {
+			updateTimer->setTimerType(Qt::PreciseTimer);
+			updateTimer->start(FAST_METER_INTERVAL_MS);
+		}
+		fastTimerRunning.store(true, std::memory_order_release);
+	} else {
+		if (!updateTimer->isActive() || updateTimer->interval() != IDLE_CHECK_INTERVAL_MS ||
+		    updateTimer->timerType() != Qt::CoarseTimer) {
+			updateTimer->setTimerType(Qt::CoarseTimer);
+			updateTimer->start(IDLE_CHECK_INTERVAL_MS);
+		}
+		fastTimerRunning.store(false, std::memory_order_release);
+	}
+}
+
+void VolumeMeter::onSharedTimerTick()
+{
+	uint64_t ts = os_gettime_ns();
+	for (VolumeMeter *meter : meters) {
+		if (meter->effectivelyVisible.load(std::memory_order_relaxed)) {
+			meter->tickMeter(ts);
+		}
+	}
+	updateSharedTimer();
+}
+
+void VolumeMeter::wakeTimer()
+{
+	wakePending.store(false, std::memory_order_release);
+	if (!effectivelyVisible.load(std::memory_order_relaxed)) {
+		return;
+	}
+	hasActiveBars = true;
+	isIdleState = false;
+	updateSharedTimer();
 }
 
 void VolumeMeter::obsSourceDestroyed(void *data, calldata_t *)
@@ -371,19 +544,38 @@ void VolumeMeter::setLevels(const float magnitude[MAX_AUDIO_CHANNELS], const flo
 			    const float inputPeak[MAX_AUDIO_CHANNELS])
 {
 	uint64_t ts = os_gettime_ns();
-	QMutexLocker locker(&dataMutex);
+	bool shouldWake = false;
 
-	currentLastUpdateTime = ts;
-	for (int channelNr = 0; channelNr < MAX_AUDIO_CHANNELS; channelNr++) {
-		currentMagnitude[channelNr] = magnitude[channelNr];
-		currentPeak[channelNr] = peak[channelNr];
-		currentInputPeak[channelNr] = inputPeak[channelNr];
+	{
+		QMutexLocker locker(&dataMutex);
+
+		bool wasIdle = (currentLastUpdateTime == 0) || ((ts - currentLastUpdateTime) > 500000000ULL);
+		currentLastUpdateTime = ts;
+
+		int limit = activeChannelLimit();
+		bool hasSignal = wasIdle;
+		for (int channelNr = 0; channelNr < MAX_AUDIO_CHANNELS; channelNr++) {
+			currentMagnitude[channelNr] = magnitude[channelNr];
+			currentPeak[channelNr] = peak[channelNr];
+			currentInputPeak[channelNr] = inputPeak[channelNr];
+			if (!hasSignal && channelNr < limit &&
+			    (peak[channelNr] > minimumLevel || magnitude[channelNr] > minimumLevel ||
+			     inputPeak[channelNr] >= minimumInputLevel)) {
+				hasSignal = true;
+			}
+		}
+
+		// In case there are more updates than redraws we must make sure
+		// that the ballistics of peak and hold are recalculated.
+		calculateBallisticsLocked(ts);
+		shouldWake = hasSignal;
 	}
 
-	// In case there are more updates then redraws we must make sure
-	// that the ballistics of peak and hold are recalculated.
-	locker.unlock();
-	calculateBallistics(ts);
+	if (shouldWake && effectivelyVisible.load(std::memory_order_relaxed) &&
+	    !fastTimerRunning.load(std::memory_order_acquire) &&
+	    !wakePending.exchange(true, std::memory_order_acq_rel)) {
+		QMetaObject::invokeMethod(this, &VolumeMeter::wakeTimer, Qt::QueuedConnection);
+	}
 }
 
 void VolumeMeter::obsVolMeterChanged(void *data, const float magnitude[MAX_AUDIO_CHANNELS],
@@ -449,6 +641,8 @@ void VolumeMeter::setUseDisabledColors(bool enable)
 
 	bool forceUpdate = true;
 	updateBackgroundCache(forceUpdate);
+	invalidateDrawnState();
+	update();
 }
 
 void VolumeMeter::setMuted(bool mute)
@@ -458,6 +652,9 @@ void VolumeMeter::setMuted(bool mute)
 	}
 
 	muted = mute;
+	updateBackgroundCache(true);
+	invalidateDrawnState();
+	update();
 }
 
 void VolumeMeter::refreshColors()
@@ -471,6 +668,8 @@ void VolumeMeter::refreshColors()
 
 	bool forceUpdate = true;
 	updateBackgroundCache(forceUpdate);
+	invalidateDrawnState();
+	update();
 }
 
 QRect VolumeMeter::getBarRect() const
@@ -503,7 +702,7 @@ inline void VolumeMeter::doLayout()
 	updateGeometry();
 }
 
-inline bool VolumeMeter::detectIdle(uint64_t ts)
+inline bool VolumeMeter::detectIdleLocked(uint64_t ts)
 {
 	double secondsSinceLastUpdate = (ts - currentLastUpdateTime) * 0.000000001;
 	if (secondsSinceLastUpdate > 0.5) {
@@ -512,6 +711,11 @@ inline bool VolumeMeter::detectIdle(uint64_t ts)
 	} else {
 		return false;
 	}
+}
+
+inline int VolumeMeter::activeChannelLimit() const
+{
+	return std::clamp(std::max(displayNrAudioChannels, channels), 2, MAX_AUDIO_CHANNELS);
 }
 
 inline void VolumeMeter::calculateBallisticsForChannel(int channelNr, uint64_t ts, qreal timeSinceLastRedraw)
@@ -573,12 +777,126 @@ inline void VolumeMeter::calculateBallisticsForChannel(int channelNr, uint64_t t
 	}
 }
 
-inline void VolumeMeter::calculateBallistics(uint64_t ts, qreal timeSinceLastRedraw)
+inline void VolumeMeter::calculateBallisticsLocked(uint64_t ts, qreal timeSinceLastRedraw)
 {
-	QMutexLocker locker(&dataMutex);
-
-	for (int channelNr = 0; channelNr < MAX_AUDIO_CHANNELS; channelNr++) {
+	int limit = activeChannelLimit();
+	for (int channelNr = 0; channelNr < limit; channelNr++) {
 		calculateBallisticsForChannel(channelNr, ts, timeSinceLastRedraw);
+	}
+}
+
+int VolumeMeter::getInputPeakBucket(float peakHold) const
+{
+	if (peakHold < minimumInputLevel) {
+		return 0;
+	} else if (peakHold < warningLevel) {
+		return 1;
+	} else if (peakHold < errorLevel) {
+		return 2;
+	} else if (peakHold < clipLevel) {
+		return 3;
+	} else {
+		return 4;
+	}
+}
+
+void VolumeMeter::computeDrawnStateLocked(bool idle, int meterLength, DrawnState &outState, bool &outActiveBars) const
+{
+	outState.valid = true;
+	outState.idle = idle;
+	outState.clipping = clipping;
+	outState.disabledColors = muted || useDisabledColors;
+	outState.vertical = vertical;
+	outState.meterLength = meterLength;
+	outState.displayChannels = std::clamp(displayNrAudioChannels, 0, MAX_AUDIO_CHANNELS);
+
+	outActiveBars = clipping;
+	const qreal scale = meterLength / minimumLevel;
+
+	for (int channelNr = 0; channelNr < outState.displayChannels; channelNr++) {
+		int channelNrFixed = (displayNrAudioChannels == 1 && channels > 2) ? 2 : channelNr;
+
+		float peak = displayPeak[channelNrFixed];
+		float peakHold = displayPeakHold[channelNrFixed];
+		float magnitude = displayMagnitude[channelNrFixed];
+		float inputPeakHold = displayInputPeakHold[channelNrFixed];
+
+		if (peak > minimumLevel || peakHold > minimumLevel || magnitude > minimumLevel ||
+		    inputPeakHold >= minimumInputLevel) {
+			outActiveBars = true;
+		}
+
+		int peakPos = clipping ? meterLength : std::clamp(meterLength - convertToInt(peak * scale), 0, meterLength);
+		int peakHoldPos = std::clamp(meterLength - convertToInt(peakHold * scale), 0, meterLength);
+		int magPos = std::clamp(meterLength - convertToInt(magnitude * scale), 0, meterLength);
+
+		outState.peakPos[channelNr] = peakPos;
+		outState.peakHoldPos[channelNr] = peakHoldPos;
+		outState.magnitudePos[channelNr] = magPos;
+		outState.inputPeakBucket[channelNr] = idle ? -1 : getInputPeakBucket(inputPeakHold);
+	}
+}
+
+void VolumeMeter::tickMeter(uint64_t ts)
+{
+	if (needLayoutChange()) {
+		doLayout();
+		invalidateDrawnState();
+		update();
+		return;
+	}
+
+	int meterLength = vertical ? rect().height() - (INDICATOR_THICKNESS + 2)
+				   : rect().width() - (INDICATOR_THICKNESS + 2);
+	if (meterLength <= 0) {
+		return;
+	}
+
+	qreal timeSinceLastRedraw = lastRedrawTime ? (ts - lastRedrawTime) * 0.000000001 : 0.0;
+	const qreal scale = meterLength / minimumLevel;
+	const int clipPosition = meterLength - convertToInt(clipLevel * scale);
+
+	DrawnState nextState;
+	bool activeBars = false;
+	bool idle = true;
+	bool triggeredClip = false;
+
+	{
+		QMutexLocker locker(&dataMutex);
+		calculateBallisticsLocked(ts, timeSinceLastRedraw);
+		idle = detectIdleLocked(ts);
+
+		if (!clipping) {
+			int chCount = std::clamp(displayNrAudioChannels, 0, MAX_AUDIO_CHANNELS);
+			for (int ch = 0; ch < chCount; ch++) {
+				int idx = (displayNrAudioChannels == 1 && channels > 2) ? 2 : ch;
+				int peakPos = meterLength - convertToInt(displayPeak[idx] * scale);
+				if (peakPos >= clipPosition) {
+					clipping = true;
+					triggeredClip = true;
+					break;
+				}
+			}
+		}
+
+		computeDrawnStateLocked(idle, meterLength, nextState, activeBars);
+	}
+
+	if (triggeredClip) {
+		QTimer::singleShot(CLIP_FLASH_DURATION_MS, this, [this]() {
+			clipping = false;
+			invalidateDrawnState();
+			update(getBarRect());
+			updateSharedTimer();
+		});
+	}
+
+	lastRedrawTime = ts;
+	isIdleState = idle;
+	hasActiveBars = activeBars || clipping;
+
+	if (nextState != lastDrawnState) {
+		update(getBarRect());
 	}
 }
 
@@ -668,7 +986,7 @@ void VolumeMeter::updateBackgroundCache(bool force)
 		return;
 	}
 
-	if (!force && backgroundCache.size() == size() && !backgroundCache.isNull()) {
+	if (!force && backgroundCache.deviceIndependentSize().toSize() == size() && !backgroundCache.isNull()) {
 		return;
 	}
 
@@ -727,7 +1045,7 @@ void VolumeMeter::updateBackgroundCache(bool force)
 	}
 }
 
-inline int VolumeMeter::convertToInt(float number)
+inline int VolumeMeter::convertToInt(float number) const
 {
 	constexpr int min = std::numeric_limits<int>::min();
 	constexpr int max = std::numeric_limits<int>::max();
@@ -744,10 +1062,47 @@ inline int VolumeMeter::convertToInt(float number)
 
 void VolumeMeter::paintEvent(QPaintEvent *)
 {
+	if (needLayoutChange()) {
+		doLayout();
+	}
+
 	uint64_t ts = os_gettime_ns();
-	qreal timeSinceLastRedraw = (ts - lastRedrawTime) * 0.000000001;
-	calculateBallistics(ts, timeSinceLastRedraw);
-	bool idle = detectIdle(ts);
+	int meterStart = INDICATOR_THICKNESS + 2;
+	int meterLength = vertical ? rect().height() - (INDICATOR_THICKNESS + 2)
+				   : rect().width() - (INDICATOR_THICKNESS + 2);
+	const qreal scale = meterLength / minimumLevel;
+
+	int chCount = std::clamp(displayNrAudioChannels, 0, MAX_AUDIO_CHANNELS);
+	std::array<float, MAX_AUDIO_CHANNELS> peaks{};
+	std::array<float, MAX_AUDIO_CHANNELS> peakHolds{};
+	std::array<float, MAX_AUDIO_CHANNELS> magnitudes{};
+	std::array<float, MAX_AUDIO_CHANNELS> inputPeakHolds{};
+	bool idle = true;
+	bool activeBars = false;
+	DrawnState drawnState;
+
+	{
+		QMutexLocker locker(&dataMutex);
+		if (lastRedrawTime == 0 || (ts - lastRedrawTime) > 5000000ULL) {
+			qreal timeSinceLastRedraw = lastRedrawTime ? (ts - lastRedrawTime) * 0.000000001 : 0.0;
+			calculateBallisticsLocked(ts, timeSinceLastRedraw);
+			lastRedrawTime = ts;
+		}
+		idle = detectIdleLocked(ts);
+		computeDrawnStateLocked(idle, meterLength, drawnState, activeBars);
+
+		for (int channelNr = 0; channelNr < chCount; channelNr++) {
+			int channelNrFixed = (displayNrAudioChannels == 1 && channels > 2) ? 2 : channelNr;
+			peaks[channelNr] = displayPeak[channelNrFixed];
+			peakHolds[channelNr] = displayPeakHold[channelNrFixed];
+			magnitudes[channelNr] = displayMagnitude[channelNrFixed];
+			inputPeakHolds[channelNr] = displayInputPeakHold[channelNrFixed];
+		}
+	}
+
+	isIdleState = idle;
+	hasActiveBars = activeBars || clipping;
+	lastDrawnState = drawnState;
 
 	QPainter painter(this);
 
@@ -755,12 +1110,6 @@ void VolumeMeter::paintEvent(QPaintEvent *)
 	QColor nominal = disabledColors ? foregroundNominalColorDisabled : foregroundNominalColor;
 	QColor warning = disabledColors ? foregroundWarningColorDisabled : foregroundWarningColor;
 	QColor error = disabledColors ? foregroundErrorColorDisabled : foregroundErrorColor;
-
-	int meterStart = INDICATOR_THICKNESS + 2;
-	int meterLength = vertical ? rect().height() - (INDICATOR_THICKNESS + 2)
-				   : rect().width() - (INDICATOR_THICKNESS + 2);
-
-	const qreal scale = meterLength / minimumLevel;
 
 	// Paint cached background pixmap
 	painter.drawPixmap(0, 0, backgroundCache);
@@ -773,18 +1122,10 @@ void VolumeMeter::paintEvent(QPaintEvent *)
 	int nominalLength = warningPosition;
 	int warningLength = nominalLength + (errorPosition - warningPosition);
 
-	for (int channelNr = 0; channelNr < displayNrAudioChannels; channelNr++) {
-		int channelNrFixed = (displayNrAudioChannels == 1 && channels > 2) ? 2 : channelNr;
-
-		QMutexLocker locker(&dataMutex);
-		float peak = displayPeak[channelNrFixed];
-		float peakHold = displayPeakHold[channelNrFixed];
-		float magnitude = displayMagnitude[channelNrFixed];
-
-		int peakPosition = meterLength - convertToInt(peak * scale);
-		int peakHoldPosition = meterLength - convertToInt(peakHold * scale);
-		int magnitudePosition = meterLength - convertToInt(magnitude * scale);
-		locker.unlock();
+	for (int channelNr = 0; channelNr < chCount; channelNr++) {
+		int peakPosition = meterLength - convertToInt(peaks[channelNr] * scale);
+		int peakHoldPosition = meterLength - convertToInt(peakHolds[channelNr] * scale);
+		int magnitudePosition = meterLength - convertToInt(magnitudes[channelNr] * scale);
 
 		if (clipping) {
 			peakPosition = meterLength;
@@ -803,7 +1144,12 @@ void VolumeMeter::paintEvent(QPaintEvent *)
 		// Draw audio meter peak bars
 		if (peakPosition >= clipPosition) {
 			if (!clipping) {
-				QTimer::singleShot(CLIP_FLASH_DURATION_MS, this, [&]() { clipping = false; });
+				QTimer::singleShot(CLIP_FLASH_DURATION_MS, this, [this]() {
+					clipping = false;
+					invalidateDrawnState();
+					update(getBarRect());
+					updateSharedTimer();
+				});
 				clipping = true;
 			}
 
@@ -856,20 +1202,45 @@ void VolumeMeter::paintEvent(QPaintEvent *)
 		// Draw audio input indicator
 		if (vertical) {
 			painter.fillRect(channelOffset, rect().height(), meterThickness, -INDICATOR_THICKNESS,
-					 getPeakColor(displayInputPeakHold[channelNrFixed]));
+					 getPeakColor(inputPeakHolds[channelNr]));
 		} else {
 			painter.fillRect(0, channelOffset, INDICATOR_THICKNESS, meterThickness,
-					 getPeakColor(displayInputPeakHold[channelNrFixed]));
+					 getPeakColor(inputPeakHolds[channelNr]));
 		}
 	}
-
-	lastRedrawTime = ts;
 }
 
 void VolumeMeter::resizeEvent(QResizeEvent *event)
 {
 	updateBackgroundCache();
+	invalidateDrawnState();
 	return QWidget::resizeEvent(event);
+}
+
+void VolumeMeter::showEvent(QShowEvent *event)
+{
+	QWidget::showEvent(event);
+	if (needLayoutChange()) {
+		doLayout();
+	}
+	updateEffectiveVisibility();
+	updateSharedTimer();
+}
+
+void VolumeMeter::hideEvent(QHideEvent *event)
+{
+	QWidget::hideEvent(event);
+	updateEffectiveVisibility();
+	updateSharedTimer();
+}
+
+void VolumeMeter::changeEvent(QEvent *event)
+{
+	QWidget::changeEvent(event);
+	if (event->type() == QEvent::ParentChange) {
+		updateEffectiveVisibility();
+		updateSharedTimer();
+	}
 }
 
 void VolumeMeter::mousePressEvent(QMouseEvent *event)
