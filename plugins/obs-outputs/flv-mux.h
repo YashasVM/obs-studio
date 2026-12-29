@@ -105,7 +105,7 @@ extern void flv_packet_ex_write_body(struct encoder_packet *packet, enum video_i
 				     enum flv_video_ex_kind kind, size_t idx, uint8_t *dst,
 				     struct flv_packet_info *info);
 
-extern size_t flv_packet_audio_ex_body_size(const struct encoder_packet *packet, size_t idx);
+extern size_t flv_packet_audio_ex_body_size(const struct encoder_packet *packet, enum audio_id_t codec, size_t idx);
 extern void flv_packet_audio_ex_write_body(struct encoder_packet *packet, enum audio_id_t codec, int32_t dts_offset,
 					   enum flv_audio_ex_kind kind, size_t idx, uint8_t *dst,
 					   struct flv_packet_info *info);

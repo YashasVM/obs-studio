@@ -314,6 +314,26 @@ static inline void put_be32(uint8_t **p, uint32_t v)
 	*p = dst + 4;
 }
 
+static inline bool is_valid_audio_codec(enum audio_id_t id)
+{
+	return id == AUDIO_CODEC_AAC;
+}
+
+static inline bool is_valid_video_codec(enum video_id_t id)
+{
+	switch (id) {
+	case CODEC_H264:
+	case CODEC_AV1:
+		return true;
+#ifdef ENABLE_HEVC
+	case CODEC_HEVC:
+		return true;
+#endif
+	default:
+		return false;
+	}
+}
+
 static inline void put_a4cc(uint8_t **p, enum audio_id_t id)
 {
 	switch (id) {
@@ -453,10 +473,15 @@ static inline int resolve_audio_ex_type(enum flv_audio_ex_kind kind)
 	return (kind == FLV_AUDIO_EX_START) ? AUDIO_PACKETTYPE_SEQ_START : AUDIO_PACKETTYPE_FRAMES;
 }
 
-size_t flv_packet_audio_ex_body_size(const struct encoder_packet *packet, size_t idx)
+size_t flv_packet_audio_ex_body_size(const struct encoder_packet *packet, enum audio_id_t codec_id, size_t idx)
 {
 	if (!packet->data || !packet->size)
 		return 0;
+
+	if (!is_valid_audio_codec(codec_id)) {
+		assert(0 && "Tried to serialize unsupported audio codec");
+		return 0;
+	}
 
 	size_t header_metadata_size = 5; // w8+wa4cc
 	if (idx > 0)
@@ -504,7 +529,7 @@ static void flv_packet_audio_ex(struct encoder_packet *packet, enum audio_id_t c
 {
 	assert(packet->type == OBS_ENCODER_AUDIO);
 
-	size_t body_size = flv_packet_audio_ex_body_size(packet, idx);
+	size_t body_size = flv_packet_audio_ex_body_size(packet, codec_id, idx);
 	if (!body_size) {
 		*output = NULL;
 		*size = 0;
@@ -516,10 +541,11 @@ static void flv_packet_audio_ex(struct encoder_packet *packet, enum audio_id_t c
 	struct flv_packet_info info;
 
 	flv_packet_audio_ex_write_body(packet, codec_id, dts_offset, kind, idx, buf + 11, &info);
+	assert(info.body_size == body_size);
 	write_flv_tag_envelope(buf, &info);
 
 	*output = buf;
-	*size = total_size;
+	*size = 11 + info.body_size + 4;
 }
 
 static inline int resolve_video_ex_type(const struct encoder_packet *packet, enum video_id_t codec_id,
@@ -544,6 +570,11 @@ static inline int resolve_video_ex_type(const struct encoder_packet *packet, enu
 size_t flv_packet_ex_body_size(const struct encoder_packet *packet, enum video_id_t codec_id,
 			       enum flv_video_ex_kind kind, size_t idx)
 {
+	if (!is_valid_video_codec(codec_id)) {
+		assert(0 && "Tried to serialize unsupported video codec");
+		return 0;
+	}
+
 	int type = resolve_video_ex_type(packet, codec_id, kind);
 	size_t header_metadata_size = 5; // w8+w4cc
 
@@ -606,15 +637,22 @@ static void flv_packet_ex(struct encoder_packet *packet, enum video_id_t codec_i
 	assert(packet->type == OBS_ENCODER_VIDEO);
 
 	size_t body_size = flv_packet_ex_body_size(packet, codec_id, kind, idx);
+	if (!body_size) {
+		*output = NULL;
+		*size = 0;
+		return;
+	}
+
 	size_t total_size = 11 + body_size + 4;
 	uint8_t *buf = bmalloc(total_size);
 	struct flv_packet_info info;
 
 	flv_packet_ex_write_body(packet, codec_id, dts_offset, kind, idx, buf + 11, &info);
+	assert(info.body_size == body_size);
 	write_flv_tag_envelope(buf, &info);
 
 	*output = buf;
-	*size = total_size;
+	*size = 11 + info.body_size + 4;
 }
 
 void flv_packet_start(struct encoder_packet *packet, enum video_id_t codec, uint8_t **output, size_t *size, size_t idx)

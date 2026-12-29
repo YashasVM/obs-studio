@@ -148,7 +148,6 @@ static void rtmp_stream_destroy(void *data)
 
 	if (stream->write_buf)
 		bfree(stream->write_buf);
-	free(stream->send_buf);
 	bfree(stream);
 }
 
@@ -400,27 +399,42 @@ static int handle_socket_read(struct rtmp_stream *stream)
 	return 0;
 }
 
-static uint8_t *ensure_send_buf(struct rtmp_stream *stream, size_t body_size)
-{
-	if (body_size > SIZE_MAX - RTMP_MAX_HEADER_SIZE)
-		return NULL;
+#define RTMP_MAX_BODY_SIZE 0xFFFFFFu
 
-	size_t needed = RTMP_MAX_HEADER_SIZE + body_size;
-	if (needed > stream->send_buf_cap) {
-		free(stream->send_buf);
-		stream->send_buf = malloc(needed);
-		if (!stream->send_buf) {
-			stream->send_buf_cap = 0;
-			return NULL;
-		}
-		stream->send_buf_cap = needed;
+/* Thread-local reusable packet buffer for send_thread with RTMP_MAX_HEADER_SIZE headroom. */
+struct rtmp_send_buf {
+	uint8_t *data;
+	size_t cap;
+};
+
+static uint8_t *ensure_send_buf(struct rtmp_stream *stream, struct rtmp_send_buf *buf, size_t body_size)
+{
+	if (body_size > RTMP_MAX_BODY_SIZE) {
+		warn("RTMP packet body size %zu exceeds 24-bit RTMP limit (%u)", body_size, RTMP_MAX_BODY_SIZE);
+		return NULL;
 	}
 
-	return stream->send_buf + RTMP_MAX_HEADER_SIZE;
+	size_t needed = RTMP_MAX_HEADER_SIZE + body_size;
+	if (needed > buf->cap) {
+		free(buf->data);
+		buf->data = malloc(needed);
+		if (!buf->data) {
+			buf->cap = 0;
+			return NULL;
+		}
+		buf->cap = needed;
+	}
+
+	return buf->data + RTMP_MAX_HEADER_SIZE;
 }
 
 static int send_rtmp_body(struct rtmp_stream *stream, const struct flv_packet_info *info, uint8_t *body)
 {
+	if (info->body_size > RTMP_MAX_BODY_SIZE) {
+		warn("RTMP packet body size %zu exceeds 24-bit RTMP limit (%u)", info->body_size, RTMP_MAX_BODY_SIZE);
+		return -1;
+	}
+
 	RTMP *r = &stream->rtmp;
 	RTMPPacket pkt = {0};
 
@@ -445,7 +459,8 @@ static int send_rtmp_body(struct rtmp_stream *stream, const struct flv_packet_in
 	return (int)(info->body_size + 15);
 }
 
-static int send_packet(struct rtmp_stream *stream, struct encoder_packet *packet, bool is_header)
+static int send_packet(struct rtmp_stream *stream, struct rtmp_send_buf *buf, struct encoder_packet *packet,
+		       bool is_header)
 {
 	struct flv_packet_info info;
 	size_t body_size;
@@ -457,7 +472,7 @@ static int send_packet(struct rtmp_stream *stream, struct encoder_packet *packet
 
 	body_size = flv_packet_mux_body_size(packet);
 	if (body_size > 0) {
-		uint8_t *body = ensure_send_buf(stream, body_size);
+		uint8_t *body = ensure_send_buf(stream, buf, body_size);
 		if (!body) {
 			ret = -1;
 			goto release;
@@ -484,8 +499,8 @@ release:
 	return ret;
 }
 
-static int send_packet_ex(struct rtmp_stream *stream, struct encoder_packet *packet, bool is_header, bool is_footer,
-			  size_t idx)
+static int send_packet_ex(struct rtmp_stream *stream, struct rtmp_send_buf *buf, struct encoder_packet *packet,
+			  bool is_header, bool is_footer, size_t idx)
 {
 	struct flv_packet_info info;
 	enum flv_video_ex_kind kind;
@@ -509,7 +524,13 @@ static int send_packet_ex(struct rtmp_stream *stream, struct encoder_packet *pac
 	}
 
 	body_size = flv_packet_ex_body_size(packet, stream->video_codec[idx], kind, idx);
-	uint8_t *body = ensure_send_buf(stream, body_size);
+	if (!body_size) {
+		warn("Unsupported video codec %d for track %zu", (int)stream->video_codec[idx], idx);
+		ret = -1;
+		goto release;
+	}
+
+	uint8_t *body = ensure_send_buf(stream, buf, body_size);
 	if (!body) {
 		ret = -1;
 		goto release;
@@ -534,7 +555,8 @@ release:
 	return ret;
 }
 
-static int send_audio_packet_ex(struct rtmp_stream *stream, struct encoder_packet *packet, bool is_header, size_t idx)
+static int send_audio_packet_ex(struct rtmp_stream *stream, struct rtmp_send_buf *buf, struct encoder_packet *packet,
+				bool is_header, size_t idx)
 {
 	struct flv_packet_info info;
 	enum flv_audio_ex_kind kind = is_header ? FLV_AUDIO_EX_START : FLV_AUDIO_EX_FRAMES;
@@ -545,9 +567,9 @@ static int send_audio_packet_ex(struct rtmp_stream *stream, struct encoder_packe
 	if (handle_socket_read(stream))
 		return -1;
 
-	body_size = flv_packet_audio_ex_body_size(packet, idx);
+	body_size = flv_packet_audio_ex_body_size(packet, stream->audio_codec[idx], idx);
 	if (body_size > 0) {
-		uint8_t *body = ensure_send_buf(stream, body_size);
+		uint8_t *body = ensure_send_buf(stream, buf, body_size);
 		if (!body) {
 			ret = -1;
 			goto release;
@@ -555,6 +577,9 @@ static int send_audio_packet_ex(struct rtmp_stream *stream, struct encoder_packe
 
 		flv_packet_audio_ex_write_body(packet, stream->audio_codec[idx], dts_offset, kind, idx, body, &info);
 		ret = send_rtmp_body(stream, &info, body);
+	} else if (packet->data && packet->size) {
+		warn("Unsupported audio codec %d for track %zu", (int)stream->audio_codec[idx], idx);
+		ret = -1;
 	}
 
 release:
@@ -566,8 +591,8 @@ release:
 	return ret;
 }
 
-static inline bool send_headers(struct rtmp_stream *stream);
-static inline bool send_footers(struct rtmp_stream *stream);
+static inline bool send_headers(struct rtmp_stream *stream, struct rtmp_send_buf *buf);
+static inline bool send_footers(struct rtmp_stream *stream, struct rtmp_send_buf *buf);
 
 static inline bool can_shutdown_stream(struct rtmp_stream *stream, struct encoder_packet *packet)
 {
@@ -712,6 +737,7 @@ static void log_sndbuf_size(struct rtmp_stream *stream)
 static void *send_thread(void *data)
 {
 	struct rtmp_stream *stream = data;
+	struct rtmp_send_buf send_buf = {0};
 
 	os_set_thread_name("rtmp-stream: send_thread");
 
@@ -738,7 +764,7 @@ static void *send_thread(void *data)
 		}
 
 		if (!stream->sent_headers) {
-			if (!send_headers(stream)) {
+			if (!send_headers(stream, &send_buf)) {
 				os_atomic_set_bool(&stream->disconnected, true);
 				break;
 			}
@@ -753,11 +779,11 @@ static void *send_thread(void *data)
 		if (packet.type == OBS_ENCODER_VIDEO &&
 		    (stream->video_codec[packet.track_idx] != CODEC_H264 ||
 		     (stream->video_codec[packet.track_idx] == CODEC_H264 && packet.track_idx != 0))) {
-			sent = send_packet_ex(stream, &packet, false, false, packet.track_idx);
+			sent = send_packet_ex(stream, &send_buf, &packet, false, false, packet.track_idx);
 		} else if (packet.type == OBS_ENCODER_AUDIO && packet.track_idx != 0) {
-			sent = send_audio_packet_ex(stream, &packet, false, packet.track_idx);
+			sent = send_audio_packet_ex(stream, &send_buf, &packet, false, packet.track_idx);
 		} else {
-			sent = send_packet(stream, &packet, false);
+			sent = send_packet(stream, &send_buf, &packet, false);
 		}
 
 		if (sent < 0) {
@@ -780,10 +806,10 @@ static void *send_thread(void *data)
 		info("Disconnected from %s", stream->path.array);
 	} else if (encode_error) {
 		info("Encoder error, disconnecting");
-		send_footers(stream); // Y2023 spec
+		send_footers(stream, &send_buf); // Y2023 spec
 	} else {
 		info("User stopped the stream");
-		send_footers(stream); // Y2023 spec
+		send_footers(stream, &send_buf); // Y2023 spec
 	}
 
 #ifdef _WIN32
@@ -801,6 +827,9 @@ static void *send_thread(void *data)
 	set_output_error(stream);
 
 	RTMP_Close(&stream->rtmp);
+	free(send_buf.data);
+	send_buf.data = NULL;
+	send_buf.cap = 0;
 
 	/* reset bitrate on stop */
 	if (stream->dbr_enabled) {
@@ -820,9 +849,6 @@ static void *send_thread(void *data)
 	}
 
 	free_packets(stream);
-	free(stream->send_buf);
-	stream->send_buf = NULL;
-	stream->send_buf_cap = 0;
 	os_event_reset(stream->stop_event);
 	os_atomic_set_bool(&stream->active, false);
 	stream->sent_headers = false;
@@ -843,7 +869,7 @@ static bool send_meta_data(struct rtmp_stream *stream)
 	return success;
 }
 
-static bool send_audio_header(struct rtmp_stream *stream, size_t idx)
+static bool send_audio_header(struct rtmp_stream *stream, struct rtmp_send_buf *buf, size_t idx)
 {
 	obs_output_t *context = stream->output;
 	obs_encoder_t *aencoder = obs_output_get_audio_encoder(context, idx);
@@ -858,15 +884,15 @@ static bool send_audio_header(struct rtmp_stream *stream, size_t idx)
 	if (obs_encoder_get_extra_data(aencoder, &header, &packet.size)) {
 		packet.data = bmemdup(header, packet.size);
 		if (idx == 0) {
-			return send_packet(stream, &packet, true) >= 0;
+			return send_packet(stream, buf, &packet, true) >= 0;
 		} else {
-			return send_audio_packet_ex(stream, &packet, true, idx) >= 0;
+			return send_audio_packet_ex(stream, buf, &packet, true, idx) >= 0;
 		}
 	}
 	return false;
 }
 
-static bool send_video_header(struct rtmp_stream *stream, size_t idx)
+static bool send_video_header(struct rtmp_stream *stream, struct rtmp_send_buf *buf, size_t idx)
 {
 	obs_output_t *context = stream->output;
 	obs_encoder_t *vencoder = obs_output_get_video_encoder2(context, idx);
@@ -890,20 +916,20 @@ static bool send_video_header(struct rtmp_stream *stream, size_t idx)
 		packet.size = obs_parse_avc_header(&packet.data, header, size);
 		// Always send H.264 on track 0 as old style for compatibility.
 		if (idx == 0) {
-			return send_packet(stream, &packet, true) >= 0;
+			return send_packet(stream, buf, &packet, true) >= 0;
 		} else {
-			return send_packet_ex(stream, &packet, true, false, idx) >= 0;
+			return send_packet_ex(stream, buf, &packet, true, false, idx) >= 0;
 		}
 	case CODEC_HEVC:
 #ifdef ENABLE_HEVC
 		packet.size = obs_parse_hevc_header(&packet.data, header, size);
-		return send_packet_ex(stream, &packet, true, false, idx) >= 0;
+		return send_packet_ex(stream, buf, &packet, true, false, idx) >= 0;
 #else
 		return false;
 #endif
 	case CODEC_AV1:
 		packet.size = obs_parse_av1_header(&packet.data, header, size);
-		return send_packet_ex(stream, &packet, true, false, idx) >= 0;
+		return send_packet_ex(stream, buf, &packet, true, false, idx) >= 0;
 	}
 
 	return false;
@@ -1002,15 +1028,15 @@ static bool send_video_metadata(struct rtmp_stream *stream, size_t idx)
 	return true;
 }
 
-static bool send_video_footer(struct rtmp_stream *stream, size_t idx)
+static bool send_video_footer(struct rtmp_stream *stream, struct rtmp_send_buf *buf, size_t idx)
 {
 	struct encoder_packet packet = {.type = OBS_ENCODER_VIDEO, .timebase_den = 1, .keyframe = false};
 	packet.size = 0;
 
-	return send_packet_ex(stream, &packet, false, true, idx) >= 0;
+	return send_packet_ex(stream, buf, &packet, false, true, idx) >= 0;
 }
 
-static inline bool send_headers(struct rtmp_stream *stream)
+static inline bool send_headers(struct rtmp_stream *stream, struct rtmp_send_buf *buf)
 {
 	stream->sent_headers = true;
 
@@ -1019,7 +1045,7 @@ static inline bool send_headers(struct rtmp_stream *stream)
 		if (!enc)
 			continue;
 
-		if (!send_audio_header(stream, i))
+		if (!send_audio_header(stream, buf, i))
 			return false;
 	}
 
@@ -1028,14 +1054,14 @@ static inline bool send_headers(struct rtmp_stream *stream)
 		if (!enc)
 			continue;
 
-		if (!send_video_metadata(stream, i) || !send_video_header(stream, i))
+		if (!send_video_metadata(stream, i) || !send_video_header(stream, buf, i))
 			return false;
 	}
 
 	return true;
 }
 
-static inline bool send_footers(struct rtmp_stream *stream)
+static inline bool send_footers(struct rtmp_stream *stream, struct rtmp_send_buf *buf)
 {
 	for (size_t i = 0; i < MAX_OUTPUT_VIDEO_ENCODERS; i++) {
 		obs_encoder_t *encoder = obs_output_get_video_encoder2(stream->output, i);
@@ -1045,7 +1071,7 @@ static inline bool send_footers(struct rtmp_stream *stream)
 		if (i == 0 && stream->video_codec[i] == CODEC_H264)
 			continue;
 
-		if (!send_video_footer(stream, i))
+		if (!send_video_footer(stream, buf, i))
 			return false;
 	}
 
