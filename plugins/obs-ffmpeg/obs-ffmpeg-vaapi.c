@@ -233,10 +233,15 @@ static const rc_mode_t *get_rc_mode(const char *name)
 
 	const rc_mode_t *rc_mode = RC_MODES;
 
-	while (!!rc_mode->name && astrcmpi(rc_mode->name, name) != 0)
+	while (rc_mode->name && astrcmpi(rc_mode->name, name) != 0)
 		rc_mode++;
 
-	return rc_mode ? rc_mode : RC_MODES;
+	if (rc_mode->name)
+		return rc_mode;
+
+	blog(LOG_WARNING, "[FFmpeg VAAPI encoder] Unknown rate control mode '%s', using CBR.",
+	     name ? name : "");
+	return RC_MODES;
 }
 
 static bool vaapi_update(void *data, obs_data_t *settings)
@@ -366,7 +371,7 @@ static bool vaapi_update(void *data, obs_data_t *settings)
 	     "\theight:       %d\n"
 	     "\tb-frames:     %d\n"
 	     "\tffmpeg opts:  %s\n",
-	     device, rate_control, profile, level, qp, bitrate, maxrate, enc->context->gop_size, enc->context->width,
+	     device, rc_mode->name, profile, level, qp, bitrate, maxrate, enc->context->gop_size, enc->context->width,
 	     enc->context->height, enc->context->max_b_frames, ffmpeg_opts);
 
 	return vaapi_init_codec(enc, device);
