@@ -1134,6 +1134,11 @@ static inline bool query_hotkey(void *data, size_t idx, obs_hotkey_binding_t *bi
 
 static inline void query_hotkeys()
 {
+	/* Querying key state can be a blocking round trip to the display server,
+	 * so don't do it when there is nothing to match the result against. */
+	if (!obs->hotkeys.bindings.num)
+		return;
+
 	uint32_t modifiers = 0;
 	if (is_pressed(OBS_KEY_SHIFT))
 		modifiers |= INTERACT_SHIFT_KEY;
