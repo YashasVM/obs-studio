@@ -359,6 +359,8 @@ void VolumeMeter::setPeakMeterType(enum obs_peak_meter_type peakMeterType)
 
 	bool forceUpdate = true;
 	updateBackgroundCache(forceUpdate);
+	invalidateDrawnState();
+	update();
 }
 
 VolumeMeter::VolumeMeter(QWidget *parent, obs_source_t *source)
@@ -469,8 +471,9 @@ void VolumeMeter::updateEffectiveVisibility()
 	QWindow *topWin = top ? top->windowHandle() : nullptr;
 	bool visible = isVisible() && top && top->isVisible() && !top->isMinimized() &&
 		       (!topWin || topWin->isExposed());
-	bool wasVisible = effectivelyVisible.exchange(visible, std::memory_order_relaxed);
+	bool wasVisible = effectivelyVisible.exchange(visible, std::memory_order_seq_cst);
 	if (visible && !wasVisible) {
+		lastRedrawTime = 0;
 		invalidateDrawnState();
 		update();
 	}
@@ -484,34 +487,11 @@ void VolumeMeter::invalidateDrawnState()
 void VolumeMeter::updateSharedTimer()
 {
 	if (!updateTimer) {
-		fastTimerRunning.store(false, std::memory_order_release);
+		fastTimerRunning.store(false, std::memory_order_seq_cst);
 		return;
 	}
 
-	bool anyVisible = false;
-	bool anyFast = false;
-	bool anyNonIdle = false;
-
-	for (VolumeMeter *meter : meters) {
-		if (!meter->effectivelyVisible.load(std::memory_order_relaxed)) {
-			continue;
-		}
-		anyVisible = true;
-		if (meter->hasActiveBars || meter->clipping || !meter->lastDrawnState.valid) {
-			anyFast = true;
-			break;
-		}
-		if (!meter->isIdleState) {
-			anyNonIdle = true;
-		}
-	}
-
-	if (!anyVisible || (!anyFast && !anyNonIdle)) {
-		if (updateTimer->isActive()) {
-			updateTimer->stop();
-		}
-		fastTimerRunning.store(false, std::memory_order_release);
-	} else if (anyFast) {
+	auto startFastTimer = []() {
 		const bool lowRes = App()->IsLowResourceMode();
 		const int activeInterval = lowRes ? LOW_RES_METER_INTERVAL_MS : FAST_METER_INTERVAL_MS;
 		const Qt::TimerType activeTimerType = lowRes ? Qt::CoarseTimer : Qt::PreciseTimer;
@@ -520,14 +500,62 @@ void VolumeMeter::updateSharedTimer()
 			updateTimer->setTimerType(activeTimerType);
 			updateTimer->start(activeInterval);
 		}
-		fastTimerRunning.store(true, std::memory_order_release);
+		fastTimerRunning.store(true, std::memory_order_seq_cst);
+	};
+
+	bool anyVisible = false;
+	bool anyFast = false;
+	bool anyNonIdle = false;
+
+	for (VolumeMeter *meter : meters) {
+		if (!meter->effectivelyVisible.load(std::memory_order_seq_cst)) {
+			continue;
+		}
+		anyVisible = true;
+		if (meter->hasActiveBars || meter->clipping || !meter->lastDrawnState.valid ||
+		    meter->wakeRequested.load(std::memory_order_seq_cst)) {
+			anyFast = true;
+			break;
+		}
+		if (!meter->isIdleState) {
+			anyNonIdle = true;
+		}
+	}
+
+	if (anyFast) {
+		startFastTimer();
+		return;
+	}
+
+	/* Publish fastTimerRunning = false before re-checking wakeRequested to close the
+	 * lost wake-up window with setLevels() on the audio thread. */
+	fastTimerRunning.store(false, std::memory_order_seq_cst);
+
+	for (VolumeMeter *meter : meters) {
+		if (meter->effectivelyVisible.load(std::memory_order_seq_cst) &&
+		    meter->wakeRequested.load(std::memory_order_seq_cst)) {
+			meter->hasActiveBars = true;
+			meter->isIdleState = false;
+			meter->lastRedrawTime = 0;
+			startFastTimer();
+			return;
+		}
+	}
+
+	for (VolumeMeter *meter : meters) {
+		meter->lastRedrawTime = 0;
+	}
+
+	if (!anyVisible || !anyNonIdle) {
+		if (updateTimer->isActive()) {
+			updateTimer->stop();
+		}
 	} else {
 		if (!updateTimer->isActive() || updateTimer->interval() != IDLE_CHECK_INTERVAL_MS ||
 		    updateTimer->timerType() != Qt::CoarseTimer) {
 			updateTimer->setTimerType(Qt::CoarseTimer);
 			updateTimer->start(IDLE_CHECK_INTERVAL_MS);
 		}
-		fastTimerRunning.store(false, std::memory_order_release);
 	}
 }
 
@@ -545,11 +573,13 @@ void VolumeMeter::onSharedTimerTick()
 void VolumeMeter::wakeTimer()
 {
 	wakePending.store(false, std::memory_order_release);
-	if (!effectivelyVisible.load(std::memory_order_relaxed)) {
+	wakeRequested.store(false, std::memory_order_relaxed);
+	if (!effectivelyVisible.load(std::memory_order_seq_cst)) {
 		return;
 	}
 	hasActiveBars = true;
 	isIdleState = false;
+	lastRedrawTime = 0;
 	updateSharedTimer();
 }
 
@@ -590,10 +620,13 @@ void VolumeMeter::setLevels(const float magnitude[MAX_AUDIO_CHANNELS], const flo
 		shouldWake = hasSignal;
 	}
 
-	if (shouldWake && effectivelyVisible.load(std::memory_order_relaxed) &&
-	    !fastTimerRunning.load(std::memory_order_acquire) &&
-	    !wakePending.exchange(true, std::memory_order_acq_rel)) {
-		QMetaObject::invokeMethod(this, &VolumeMeter::wakeTimer, Qt::QueuedConnection);
+	if (shouldWake) {
+		wakeRequested.store(true, std::memory_order_seq_cst);
+		if (effectivelyVisible.load(std::memory_order_seq_cst) &&
+		    !fastTimerRunning.load(std::memory_order_seq_cst) &&
+		    !wakePending.exchange(true, std::memory_order_acq_rel)) {
+			QMetaObject::invokeMethod(this, &VolumeMeter::wakeTimer, Qt::QueuedConnection);
+		}
 	}
 }
 
@@ -633,6 +666,7 @@ bool VolumeMeter::needLayoutChange()
 	}
 
 	if (displayNrAudioChannels != currentNrAudioChannels) {
+		QMutexLocker locker(&dataMutex);
 		displayNrAudioChannels = currentNrAudioChannels;
 		return true;
 	}
@@ -871,7 +905,11 @@ void VolumeMeter::tickMeter(uint64_t ts)
 		return;
 	}
 
-	qreal timeSinceLastRedraw = lastRedrawTime ? (ts - lastRedrawTime) * 0.000000001 : 0.0;
+	qreal timeSinceLastRedraw = 0.0;
+	if (lastRedrawTime && ts > lastRedrawTime) {
+		const qreal maxRedrawStep = App()->IsLowResourceMode() ? 0.25 : 0.1;
+		timeSinceLastRedraw = std::min((ts - lastRedrawTime) * 0.000000001, maxRedrawStep);
+	}
 	const qreal scale = meterLength / minimumLevel;
 	const int clipPosition = meterLength - convertToInt(clipLevel * scale);
 
@@ -879,6 +917,10 @@ void VolumeMeter::tickMeter(uint64_t ts)
 	bool activeBars = false;
 	bool idle = true;
 	bool triggeredClip = false;
+
+	/* Clear wakeRequested before locking dataMutex so any subsequent setLevels()
+	 * on the audio thread is visible to updateSharedTimer(). */
+	wakeRequested.store(false, std::memory_order_seq_cst);
 
 	{
 		QMutexLocker locker(&dataMutex);
@@ -1102,8 +1144,12 @@ void VolumeMeter::paintEvent(QPaintEvent *)
 
 	{
 		QMutexLocker locker(&dataMutex);
-		if (lastRedrawTime == 0 || (ts - lastRedrawTime) > 5000000ULL) {
-			qreal timeSinceLastRedraw = lastRedrawTime ? (ts - lastRedrawTime) * 0.000000001 : 0.0;
+		if (lastRedrawTime == 0 || (ts > lastRedrawTime && (ts - lastRedrawTime) > 5000000ULL)) {
+			qreal timeSinceLastRedraw = 0.0;
+			if (lastRedrawTime && ts > lastRedrawTime) {
+				const qreal maxRedrawStep = App()->IsLowResourceMode() ? 0.25 : 0.1;
+				timeSinceLastRedraw = std::min((ts - lastRedrawTime) * 0.000000001, maxRedrawStep);
+			}
 			calculateBallisticsLocked(ts, timeSinceLastRedraw);
 			lastRedrawTime = ts;
 		}

@@ -174,6 +174,7 @@ private:
 	DrawnState lastDrawnState;
 	std::atomic<bool> effectivelyVisible{false};
 	std::atomic<bool> wakePending{false};
+	std::atomic<bool> wakeRequested{false};
 
 public:
 	explicit VolumeMeter(QWidget *parent = nullptr, obs_source_t *source = nullptr);
