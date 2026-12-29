@@ -91,14 +91,37 @@ static uint64_t tick_sources(uint64_t cur_time, uint64_t last_time)
 /* in obs-display.c */
 extern void render_display(struct obs_display *display);
 
-static inline void render_displays(void)
+static inline bool has_enabled_displays(void)
+{
+	bool enabled = false;
+
+	pthread_mutex_lock(&obs->data.displays_mutex);
+	struct obs_display *display = obs->data.first_display;
+	while (display) {
+		if (display->enabled) {
+			enabled = true;
+			break;
+		}
+		display = display->next;
+	}
+	pthread_mutex_unlock(&obs->data.displays_mutex);
+
+	return enabled;
+}
+
+static inline void render_displays(bool *context_entered)
 {
 	struct obs_display *display;
 
 	if (!obs->data.valid)
 		return;
 
-	gs_enter_context(obs->video.graphics);
+	if (!*context_entered) {
+		if (!has_enabled_displays())
+			return;
+		gs_enter_context(obs->video.graphics);
+		*context_entered = true;
+	}
 
 	/* render extra displays/swaps */
 	pthread_mutex_lock(&obs->data.displays_mutex);
@@ -110,8 +133,6 @@ static inline void render_displays(void)
 	}
 
 	pthread_mutex_unlock(&obs->data.displays_mutex);
-
-	gs_leave_context();
 }
 
 static inline void set_render_size(uint32_t width, uint32_t height)
@@ -868,7 +889,7 @@ static const char *output_frame_render_video_name = "render_video";
 static const char *output_frame_download_frame_name = "download_frame";
 static const char *output_frame_gs_flush_name = "gs_flush";
 static const char *output_frame_output_video_data_name = "output_video_data";
-static inline void output_frame(struct obs_core_video_mix *video)
+static inline void output_frame(struct obs_core_video_mix *video, bool *context_entered)
 {
 	const bool raw_active = video->raw_was_active;
 	const bool gpu_active = video->gpu_was_active;
@@ -881,7 +902,10 @@ static inline void output_frame(struct obs_core_video_mix *video)
 	memset(&frame, 0, sizeof(struct video_data));
 
 	profile_start(output_frame_gs_context_name);
-	gs_enter_context(obs->video.graphics);
+	if (!*context_entered) {
+		gs_enter_context(obs->video.graphics);
+		*context_entered = true;
+	}
 
 	profile_start(output_frame_render_video_name);
 	GS_DEBUG_MARKER_BEGIN(GS_DEBUG_COLOR_RENDER_VIDEO, output_frame_render_video_name);
@@ -899,7 +923,10 @@ static inline void output_frame(struct obs_core_video_mix *video)
 	gs_flush();
 	profile_end(output_frame_gs_flush_name);
 
-	gs_leave_context();
+	if (raw_active && frame_ready) {
+		gs_leave_context();
+		*context_entered = false;
+	}
 	profile_end(output_frame_gs_context_name);
 
 	if (raw_active && frame_ready) {
@@ -916,14 +943,18 @@ static inline void output_frame(struct obs_core_video_mix *video)
 		video->cur_texture = 0;
 }
 
-static inline void output_frames(void)
+static inline void output_frames(bool *context_entered)
 {
 	pthread_mutex_lock(&obs->video.mixes_mutex);
 	for (size_t i = 0, num = obs->video.mixes.num; i < num; i++) {
 		struct obs_core_video_mix *mix = obs->video.mixes.array[i];
 		if (mix->view) {
-			output_frame(mix);
+			output_frame(mix, context_entered);
 		} else {
+			if (*context_entered) {
+				gs_leave_context();
+				*context_entered = false;
+			}
 			obs->video.mixes.array[i] = NULL;
 			obs_free_video_mix(mix);
 			da_erase(obs->video.mixes, i);
@@ -1094,6 +1125,11 @@ static inline bool stop_requested(void)
 	return success;
 }
 
+/* Owned by obs_graphics_thread; avoids an eglMakeCurrent enter/leave pair per
+ * frame for gs_begin_frame(), which is a no-op on OpenGL. */
+static THREAD_LOCAL graphics_t *begin_frame_graphics = NULL;
+static THREAD_LOCAL bool need_begin_frame = true;
+
 bool obs_graphics_thread_loop(struct obs_graphics_context *context)
 {
 	uint64_t frame_start = os_gettime_ns();
@@ -1104,9 +1140,18 @@ bool obs_graphics_thread_loop(struct obs_graphics_context *context)
 	profile_start(context->video_thread_name);
 	source_profiler_frame_begin();
 
-	gs_enter_context(obs->video.graphics);
-	gs_begin_frame();
-	gs_leave_context();
+	if (begin_frame_graphics != obs->video.graphics) {
+		gs_enter_context(obs->video.graphics);
+		need_begin_frame = gs_get_device_type() != GS_DEVICE_OPENGL;
+		if (need_begin_frame)
+			gs_begin_frame();
+		gs_leave_context();
+		begin_frame_graphics = obs->video.graphics;
+	} else if (need_begin_frame) {
+		gs_enter_context(obs->video.graphics);
+		gs_begin_frame();
+		gs_leave_context();
+	}
 
 	profile_start(tick_sources_name);
 	context->last_time = tick_sources(obs->video.video_time, context->last_time);
@@ -1120,14 +1165,19 @@ bool obs_graphics_thread_loop(struct obs_graphics_context *context)
 	}
 #endif
 
+	bool context_entered = false;
+
 	source_profiler_render_begin();
 	profile_start(output_frame_name);
-	output_frames();
+	output_frames(&context_entered);
 	profile_end(output_frame_name);
 
 	profile_start(render_displays_name);
-	render_displays();
+	render_displays(&context_entered);
 	profile_end(render_displays_name);
+
+	if (context_entered)
+		gs_leave_context();
 	source_profiler_render_end();
 
 	execute_graphics_tasks();
@@ -1166,6 +1216,8 @@ void *obs_graphics_thread(void *param)
 #endif // #ifdef _WIN32
 
 	is_graphics_thread = true;
+	begin_frame_graphics = NULL;
+	need_begin_frame = true;
 
 	const uint64_t interval = obs->video.video_frame_interval_ns;
 
