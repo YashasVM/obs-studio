@@ -107,9 +107,12 @@ mkdir -p \
 
 cp -a "${STAGE_DIR}${PREFIX}/." "${DEB_ROOT}${PREFIX}/"
 
-# Remove upstream desktop/metainfo under /opt to keep the prefix tidy;
+# Remove upstream desktop/metainfo/icons under /opt to keep the prefix tidy;
 # side-by-side desktop integration is installed under /usr/share with unique names.
-rm -rf "${DEB_ROOT}${PREFIX}/share/applications" "${DEB_ROOT}${PREFIX}/share/metainfo"
+rm -rf \
+  "${DEB_ROOT}${PREFIX}/share/applications" \
+  "${DEB_ROOT}${PREFIX}/share/metainfo" \
+  "${DEB_ROOT}${PREFIX}/share/icons"
 
 # Create empty third-party plugin directories under the private prefix.
 mkdir -p \
