@@ -124,6 +124,10 @@ struct rtmp_stream {
 
 	RTMP rtmp;
 
+	/* Reusable RTMP packet send buffer with RTMP_MAX_HEADER_SIZE headroom; owned by send_thread */
+	uint8_t *send_buf;
+	size_t send_buf_cap;
+
 	bool new_socket_loop;
 	bool low_latency_mode;
 	bool disable_send_window_optimization;

@@ -148,6 +148,7 @@ static void rtmp_stream_destroy(void *data)
 
 	if (stream->write_buf)
 		bfree(stream->write_buf);
+	free(stream->send_buf);
 	bfree(stream);
 }
 
@@ -399,85 +400,164 @@ static int handle_socket_read(struct rtmp_stream *stream)
 	return 0;
 }
 
+static uint8_t *ensure_send_buf(struct rtmp_stream *stream, size_t body_size)
+{
+	if (body_size > SIZE_MAX - RTMP_MAX_HEADER_SIZE)
+		return NULL;
+
+	size_t needed = RTMP_MAX_HEADER_SIZE + body_size;
+	if (needed > stream->send_buf_cap) {
+		free(stream->send_buf);
+		stream->send_buf = malloc(needed);
+		if (!stream->send_buf) {
+			stream->send_buf_cap = 0;
+			return NULL;
+		}
+		stream->send_buf_cap = needed;
+	}
+
+	return stream->send_buf + RTMP_MAX_HEADER_SIZE;
+}
+
+static int send_rtmp_body(struct rtmp_stream *stream, const struct flv_packet_info *info, uint8_t *body)
+{
+	RTMP *r = &stream->rtmp;
+	RTMPPacket pkt = {0};
+
+	pkt.m_nChannel = 0x04; /* source channel */
+	pkt.m_nInfoField2 = r->Link.streams[0].id;
+	pkt.m_packetType = info->packet_type;
+	pkt.m_nBodySize = (uint32_t)info->body_size;
+	pkt.m_nTimeStamp = info->timestamp;
+	pkt.m_body = (char *)body;
+
+	if (((pkt.m_packetType == RTMP_PACKET_TYPE_AUDIO || pkt.m_packetType == RTMP_PACKET_TYPE_VIDEO) &&
+	     !pkt.m_nTimeStamp) ||
+	    pkt.m_packetType == RTMP_PACKET_TYPE_INFO) {
+		pkt.m_headerType = RTMP_PACKET_SIZE_LARGE;
+	} else {
+		pkt.m_headerType = RTMP_PACKET_SIZE_MEDIUM;
+	}
+
+	if (!RTMP_SendPacket(r, &pkt, FALSE))
+		return -1;
+
+	return (int)(info->body_size + 15);
+}
+
 static int send_packet(struct rtmp_stream *stream, struct encoder_packet *packet, bool is_header)
 {
-	uint8_t *data;
-	size_t size;
+	struct flv_packet_info info;
+	size_t body_size;
+	size_t flv_size = 0;
 	int ret = 0;
 
 	if (handle_socket_read(stream))
 		return -1;
 
-	flv_packet_mux(packet, is_header ? 0 : stream->start_dts_offset, &data, &size, is_header);
+	body_size = flv_packet_mux_body_size(packet);
+	if (body_size > 0) {
+		uint8_t *body = ensure_send_buf(stream, body_size);
+		if (!body) {
+			ret = -1;
+			goto release;
+		}
+
+		flv_packet_mux_write_body(packet, is_header ? 0 : (int32_t)stream->start_dts_offset, is_header, body,
+					  &info);
+		flv_size = info.body_size + 15;
 
 #ifdef TEST_FRAMEDROPS
-	droptest_cap_data_rate(stream, size);
+		droptest_cap_data_rate(stream, flv_size);
 #endif
 
-	ret = RTMP_Write(&stream->rtmp, (char *)data, (int)size, 0);
-	bfree(data);
+		ret = send_rtmp_body(stream, &info, body);
+	}
 
+release:
 	if (is_header)
 		bfree(packet->data);
 	else
 		obs_encoder_packet_release(packet);
 
-	stream->total_bytes_sent += size;
+	stream->total_bytes_sent += flv_size;
 	return ret;
 }
 
 static int send_packet_ex(struct rtmp_stream *stream, struct encoder_packet *packet, bool is_header, bool is_footer,
 			  size_t idx)
 {
-	uint8_t *data;
-	size_t size = 0;
+	struct flv_packet_info info;
+	enum flv_video_ex_kind kind;
+	int32_t dts_offset;
+	size_t body_size;
+	size_t flv_size = 0;
 	int ret = 0;
 
 	if (handle_socket_read(stream))
 		return -1;
 
 	if (is_header) {
-		flv_packet_start(packet, stream->video_codec[idx], &data, &size, idx);
+		kind = FLV_VIDEO_EX_START;
+		dts_offset = 0;
 	} else if (is_footer) {
-		flv_packet_end(packet, stream->video_codec[idx], &data, &size, idx);
+		kind = FLV_VIDEO_EX_END;
+		dts_offset = 0;
 	} else {
-		flv_packet_frames(packet, stream->video_codec[idx], stream->start_dts_offset, &data, &size, idx);
+		kind = FLV_VIDEO_EX_FRAMES;
+		dts_offset = (int32_t)stream->start_dts_offset;
 	}
 
+	body_size = flv_packet_ex_body_size(packet, stream->video_codec[idx], kind, idx);
+	uint8_t *body = ensure_send_buf(stream, body_size);
+	if (!body) {
+		ret = -1;
+		goto release;
+	}
+
+	flv_packet_ex_write_body(packet, stream->video_codec[idx], dts_offset, kind, idx, body, &info);
+	flv_size = info.body_size + 15;
+
 #ifdef TEST_FRAMEDROPS
-	droptest_cap_data_rate(stream, size);
+	droptest_cap_data_rate(stream, flv_size);
 #endif
 
-	ret = RTMP_Write(&stream->rtmp, (char *)data, (int)size, 0);
-	bfree(data);
+	ret = send_rtmp_body(stream, &info, body);
 
+release:
 	if (is_header || is_footer) // manually created packets
 		bfree(packet->data);
 	else
 		obs_encoder_packet_release(packet);
 
-	stream->total_bytes_sent += size;
+	stream->total_bytes_sent += flv_size;
 	return ret;
 }
 
 static int send_audio_packet_ex(struct rtmp_stream *stream, struct encoder_packet *packet, bool is_header, size_t idx)
 {
-	uint8_t *data;
-	size_t size = 0;
+	struct flv_packet_info info;
+	enum flv_audio_ex_kind kind = is_header ? FLV_AUDIO_EX_START : FLV_AUDIO_EX_FRAMES;
+	int32_t dts_offset = is_header ? 0 : (int32_t)stream->start_dts_offset;
+	size_t body_size;
 	int ret = 0;
 
 	if (handle_socket_read(stream))
 		return -1;
 
-	if (is_header) {
-		flv_packet_audio_start(packet, stream->audio_codec[idx], &data, &size, idx);
-	} else {
-		flv_packet_audio_frames(packet, stream->audio_codec[idx], stream->start_dts_offset, &data, &size, idx);
+	body_size = flv_packet_audio_ex_body_size(packet, idx);
+	if (body_size > 0) {
+		uint8_t *body = ensure_send_buf(stream, body_size);
+		if (!body) {
+			ret = -1;
+			goto release;
+		}
+
+		flv_packet_audio_ex_write_body(packet, stream->audio_codec[idx], dts_offset, kind, idx, body, &info);
+		ret = send_rtmp_body(stream, &info, body);
 	}
 
-	ret = RTMP_Write(&stream->rtmp, (char *)data, (int)size, 0);
-	bfree(data);
-
+release:
 	if (is_header)
 		bfree(packet->data);
 	else
@@ -740,6 +820,9 @@ static void *send_thread(void *data)
 	}
 
 	free_packets(stream);
+	free(stream->send_buf);
+	stream->send_buf = NULL;
+	stream->send_buf_cap = 0;
 	os_event_reset(stream->stop_event);
 	os_atomic_set_bool(&stream->active, false);
 	stream->sent_headers = false;
