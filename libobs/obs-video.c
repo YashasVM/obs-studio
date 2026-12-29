@@ -91,37 +91,21 @@ static uint64_t tick_sources(uint64_t cur_time, uint64_t last_time)
 /* in obs-display.c */
 extern void render_display(struct obs_display *display);
 
-static inline bool has_enabled_displays(void)
-{
-	bool enabled = false;
-
-	pthread_mutex_lock(&obs->data.displays_mutex);
-	struct obs_display *display = obs->data.first_display;
-	while (display) {
-		if (display->enabled) {
-			enabled = true;
-			break;
-		}
-		display = display->next;
-	}
-	pthread_mutex_unlock(&obs->data.displays_mutex);
-
-	return enabled;
-}
-
-static inline void render_displays(bool *context_entered)
+static inline void render_displays(void)
 {
 	struct obs_display *display;
 
 	if (!obs->data.valid)
 		return;
 
-	if (!*context_entered) {
-		if (!has_enabled_displays())
-			return;
-		gs_enter_context(obs->video.graphics);
-		*context_entered = true;
-	}
+	/* Check for a preview without taking the graphics lock on headless runs. */
+	pthread_mutex_lock(&obs->data.displays_mutex);
+	const bool has_displays = obs->data.first_display != NULL;
+	pthread_mutex_unlock(&obs->data.displays_mutex);
+	if (!has_displays)
+		return;
+
+	gs_enter_context(obs->video.graphics);
 
 	/* render extra displays/swaps */
 	pthread_mutex_lock(&obs->data.displays_mutex);
@@ -133,6 +117,8 @@ static inline void render_displays(bool *context_entered)
 	}
 
 	pthread_mutex_unlock(&obs->data.displays_mutex);
+
+	gs_leave_context();
 }
 
 static inline void set_render_size(uint32_t width, uint32_t height)
@@ -887,7 +873,7 @@ static const char *output_frame_render_video_name = "render_video";
 static const char *output_frame_download_frame_name = "download_frame";
 static const char *output_frame_gs_flush_name = "gs_flush";
 static const char *output_frame_output_video_data_name = "output_video_data";
-static inline void output_frame(struct obs_core_video_mix *video, bool *context_entered)
+static inline void output_frame(struct obs_core_video_mix *video)
 {
 	const bool raw_active = video->raw_was_active;
 	const bool gpu_active = video->gpu_was_active;
@@ -900,10 +886,7 @@ static inline void output_frame(struct obs_core_video_mix *video, bool *context_
 	memset(&frame, 0, sizeof(struct video_data));
 
 	profile_start(output_frame_gs_context_name);
-	if (!*context_entered) {
-		gs_enter_context(obs->video.graphics);
-		*context_entered = true;
-	}
+	gs_enter_context(obs->video.graphics);
 
 	profile_start(output_frame_render_video_name);
 	GS_DEBUG_MARKER_BEGIN(GS_DEBUG_COLOR_RENDER_VIDEO, output_frame_render_video_name);
@@ -921,10 +904,7 @@ static inline void output_frame(struct obs_core_video_mix *video, bool *context_
 	gs_flush();
 	profile_end(output_frame_gs_flush_name);
 
-	if (raw_active && frame_ready) {
-		gs_leave_context();
-		*context_entered = false;
-	}
+	gs_leave_context();
 	profile_end(output_frame_gs_context_name);
 
 	if (raw_active && frame_ready) {
@@ -941,18 +921,14 @@ static inline void output_frame(struct obs_core_video_mix *video, bool *context_
 		video->cur_texture = 0;
 }
 
-static inline void output_frames(bool *context_entered)
+static inline void output_frames(void)
 {
 	pthread_mutex_lock(&obs->video.mixes_mutex);
 	for (size_t i = 0, num = obs->video.mixes.num; i < num; i++) {
 		struct obs_core_video_mix *mix = obs->video.mixes.array[i];
 		if (mix->view) {
-			output_frame(mix, context_entered);
+			output_frame(mix);
 		} else {
-			if (*context_entered) {
-				gs_leave_context();
-				*context_entered = false;
-			}
 			obs->video.mixes.array[i] = NULL;
 			obs_free_video_mix(mix);
 			da_erase(obs->video.mixes, i);
@@ -1163,19 +1139,14 @@ bool obs_graphics_thread_loop(struct obs_graphics_context *context)
 	}
 #endif
 
-	bool context_entered = false;
-
 	source_profiler_render_begin();
 	profile_start(output_frame_name);
-	output_frames(&context_entered);
+	output_frames();
 	profile_end(output_frame_name);
 
 	profile_start(render_displays_name);
-	render_displays(&context_entered);
+	render_displays();
 	profile_end(render_displays_name);
-
-	if (context_entered)
-		gs_leave_context();
 	source_profiler_render_end();
 
 	execute_graphics_tasks();
