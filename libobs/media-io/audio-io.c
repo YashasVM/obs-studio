@@ -58,6 +58,8 @@ static inline void audio_input_free(struct audio_input *input)
 
 struct audio_mix {
 	DARRAY(struct audio_input) inputs;
+	/* protected by audio->input_mutex */
+	size_t unclamped_inputs;
 	float buffer[MAX_AUDIO_CHANNELS][AUDIO_OUTPUT_FRAMES];
 	float buffer_unclamped[MAX_AUDIO_CHANNELS][AUDIO_OUTPUT_FRAMES];
 };
@@ -104,7 +106,8 @@ static bool resample_audio_output(struct audio_input *input, struct audio_data *
 	return success;
 }
 
-static inline void do_audio_output(struct audio_output *audio, size_t mix_idx, uint64_t timestamp, uint32_t frames)
+static inline void do_audio_output(struct audio_output *audio, size_t mix_idx, uint64_t timestamp, uint32_t frames,
+				   bool has_unclamped)
 {
 	struct audio_mix *mix = &audio->mixes[mix_idx];
 	struct audio_data data;
@@ -114,10 +117,14 @@ static inline void do_audio_output(struct audio_output *audio, size_t mix_idx, u
 	for (size_t i = mix->inputs.num; i > 0; i--) {
 		struct audio_input *input = mix->inputs.array + (i - 1);
 
+		/* Skip an unclamped input that connected mid-tick before buffer_unclamped was captured. */
+		if (input->conversion.allow_clipping && !has_unclamped)
+			continue;
+
 		float (*buf)[AUDIO_OUTPUT_FRAMES] = input->conversion.allow_clipping ? mix->buffer_unclamped
 										     : mix->buffer;
-		for (size_t i = 0; i < audio->planes; i++)
-			data.data[i] = (uint8_t *)buf[i];
+		for (size_t plane = 0; plane < audio->planes; plane++)
+			data.data[plane] = (uint8_t *)buf[plane];
 
 		data.frames = frames;
 		data.timestamp = timestamp;
@@ -129,22 +136,24 @@ static inline void do_audio_output(struct audio_output *audio, size_t mix_idx, u
 	pthread_mutex_unlock(&audio->input_mutex);
 }
 
-static inline void clamp_audio_output(struct audio_output *audio, size_t bytes)
+static inline void clamp_audio_output(struct audio_output *audio, size_t bytes, uint32_t active_mixes,
+				      uint32_t unclamped_mixes)
 {
 	size_t float_size = bytes / sizeof(float);
 
 	for (size_t mix_idx = 0; mix_idx < MAX_AUDIO_MIXES; mix_idx++) {
-		struct audio_mix *mix = &audio->mixes[mix_idx];
-
-		/* do not process mixing if a specific mix is inactive */
-		if (!mix->inputs.num)
+		if (!(active_mixes & (1u << mix_idx)))
 			continue;
+
+		struct audio_mix *mix = &audio->mixes[mix_idx];
+		bool copy_unclamped = (unclamped_mixes & (1u << mix_idx)) != 0;
 
 		for (size_t plane = 0; plane < audio->planes; plane++) {
 			float *mix_data = mix->buffer[plane];
 			float *mix_end = &mix_data[float_size];
-			/* Unclamped mix is copied directly. */
-			memcpy(mix->buffer_unclamped[plane], mix_data, bytes);
+			/* Only copy unclamped mix when at least one input requests allow_clipping. */
+			if (copy_unclamped)
+				memcpy(mix->buffer_unclamped[plane], mix_data, bytes);
 
 			while (mix_data < mix_end) {
 				float val = *mix_data;
@@ -162,6 +171,7 @@ static void input_and_output(struct audio_output *audio, uint64_t audio_time, ui
 	size_t bytes = AUDIO_OUTPUT_FRAMES * audio->block_size;
 	struct audio_output_data data[MAX_AUDIO_MIXES];
 	uint32_t active_mixes = 0;
+	uint32_t unclamped_mixes = 0;
 	uint64_t new_ts = 0;
 	bool success;
 
@@ -174,32 +184,39 @@ static void input_and_output(struct audio_output *audio, uint64_t audio_time, ui
 	/* get mixers */
 	pthread_mutex_lock(&audio->input_mutex);
 	for (size_t i = 0; i < MAX_AUDIO_MIXES; i++) {
-		if (audio->mixes[i].inputs.num)
-			active_mixes |= (1 << i);
+		if (audio->mixes[i].inputs.num) {
+			active_mixes |= (1u << i);
+			if (audio->mixes[i].unclamped_inputs)
+				unclamped_mixes |= (1u << i);
+		}
 	}
 	pthread_mutex_unlock(&audio->input_mutex);
 
-	/* clear mix buffers */
+	/* clear active mix buffers for configured planes only */
 	for (size_t mix_idx = 0; mix_idx < MAX_AUDIO_MIXES; mix_idx++) {
 		struct audio_mix *mix = &audio->mixes[mix_idx];
+		bool active = (active_mixes & (1u << mix_idx)) != 0;
 
-		memset(mix->buffer, 0, sizeof(mix->buffer));
-
-		for (size_t i = 0; i < audio->planes; i++)
+		for (size_t i = 0; i < audio->planes; i++) {
+			if (active)
+				memset(mix->buffer[i], 0, bytes);
 			data[mix_idx].data[i] = mix->buffer[i];
+		}
 	}
 
 	/* get new audio data */
 	success = audio->input_cb(audio->input_param, prev_time, audio_time, &new_ts, active_mixes, data);
-	if (!success)
+	if (!success || !active_mixes)
 		return;
 
 	/* clamps audio data to -1.0..1.0 */
-	clamp_audio_output(audio, bytes);
+	clamp_audio_output(audio, bytes, active_mixes, unclamped_mixes);
 
 	/* output */
-	for (size_t i = 0; i < MAX_AUDIO_MIXES; i++)
-		do_audio_output(audio, i, new_ts, AUDIO_OUTPUT_FRAMES);
+	for (size_t i = 0; i < MAX_AUDIO_MIXES; i++) {
+		if (active_mixes & (1u << i))
+			do_audio_output(audio, i, new_ts, AUDIO_OUTPUT_FRAMES, (unclamped_mixes & (1u << i)) != 0);
+	}
 }
 
 static void *audio_thread(void *param)
@@ -319,8 +336,11 @@ bool audio_output_connect(audio_t *audio, size_t mi, const struct audio_convert_
 			input.conversion.samples_per_sec = audio->info.samples_per_sec;
 
 		success = audio_input_init(&input, audio);
-		if (success)
+		if (success) {
 			da_push_back(mix->inputs, &input);
+			if (input.conversion.allow_clipping)
+				mix->unclamped_inputs++;
+		}
 	}
 
 	pthread_mutex_unlock(&audio->input_mutex);
@@ -338,6 +358,8 @@ void audio_output_disconnect(audio_t *audio, size_t mix_idx, audio_output_callba
 	size_t idx = audio_get_input_idx(audio, mix_idx, callback, param);
 	if (idx != DARRAY_INVALID) {
 		struct audio_mix *mix = &audio->mixes[mix_idx];
+		if (mix->inputs.array[idx].conversion.allow_clipping)
+			mix->unclamped_inputs--;
 		audio_input_free(mix->inputs.array + idx);
 		da_erase(mix->inputs, idx);
 	}
