@@ -935,6 +935,12 @@ void OBSBasic::OBSInit()
 	InitOBSCallbacks();
 	InitHotkeys();
 	ui->preview->Init();
+	connect(this, &OBSBasic::userSettingChanged, ui->preview,
+		[this](const std::string &category, const std::string &name) {
+			if (category == "Accessibility" && name == "SettingsChanged") {
+				ui->preview->UpdateAccessibilityColors();
+			}
+		});
 
 	/* hack to prevent elgato from loading its own QtNetwork that it tries
 	 * to ship with */
@@ -1669,12 +1675,18 @@ void OBSBasic::changeEvent(QEvent *event)
 				return;
 			}
 
-			if (previewEnabled) {
+			if (previewEnabled || IsPreviewProgramMode()) {
 				EnablePreviewDisplay(false);
 			}
+			if (program) {
+				program->SetDisplayEnabled(false);
+			}
 		} else if (stateEvent->oldState() & Qt::WindowMinimized && isVisible()) {
-			if (previewEnabled) {
+			if (previewEnabled || IsPreviewProgramMode()) {
 				EnablePreviewDisplay(true);
+			}
+			if (program) {
+				program->SetDisplayEnabled(true);
 			}
 		}
 	}

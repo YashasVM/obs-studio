@@ -4,7 +4,11 @@
 
 #include <QMutex>
 #include <QPixmap>
+#include <QPointer>
 #include <QWidget>
+
+#include <array>
+#include <atomic>
 
 #define FADER_PRECISION 4096.0
 
@@ -48,6 +52,13 @@ private:
 	OBSVolMeter obsVolumeMeter;
 
 	static QPointer<QTimer> updateTimer;
+	static QList<VolumeMeter *> meters;
+	static std::atomic<bool> fastTimerRunning;
+
+	static void onSharedTimerTick();
+	static void updateSharedTimer();
+	static void refreshAllVisibility();
+	static void watchTopLevelWindow(QWidget *topLevel);
 
 	static void obsVolMeterChanged(void *data, const float magnitude[MAX_AUDIO_CHANNELS],
 				       const float peak[MAX_AUDIO_CHANNELS], const float inputPeak[MAX_AUDIO_CHANNELS]);
@@ -55,13 +66,36 @@ private:
 	OBSSignal destroyedSignal;
 	static void obsSourceDestroyed(void *data, calldata_t *);
 
+	struct DrawnState {
+		bool valid = false;
+		bool idle = true;
+		bool clipping = false;
+		bool disabledColors = false;
+		bool vertical = false;
+		int meterLength = 0;
+		int displayChannels = 0;
+		std::array<int, MAX_AUDIO_CHANNELS> peakPos{};
+		std::array<int, MAX_AUDIO_CHANNELS> peakHoldPos{};
+		std::array<int, MAX_AUDIO_CHANNELS> magnitudePos{};
+		std::array<int, MAX_AUDIO_CHANNELS> inputPeakBucket{};
+
+		bool operator==(const DrawnState &other) const;
+		bool operator!=(const DrawnState &other) const { return !(*this == other); }
+	};
+
 	inline void resetLevels();
 	inline void doLayout();
-	inline bool detectIdle(uint64_t ts);
-	inline void calculateBallistics(uint64_t ts, qreal timeSinceLastRedraw = 0.0);
+	inline bool detectIdleLocked(uint64_t ts);
+	inline int activeChannelLimit() const;
+	inline void calculateBallisticsLocked(uint64_t ts, qreal timeSinceLastRedraw = 0.0);
 	inline void calculateBallisticsForChannel(int channelNr, uint64_t ts, qreal timeSinceLastRedraw);
+	int getInputPeakBucket(float peakHold) const;
+	void computeDrawnStateLocked(bool idle, int meterLength, DrawnState &outState, bool &outActiveBars) const;
+	void tickMeter(uint64_t ts);
+	void updateEffectiveVisibility();
+	void invalidateDrawnState();
 
-	inline int convertToInt(float number);
+	inline int convertToInt(float number) const;
 	QColor getPeakColor(float peakHold);
 
 	void paintHTicks(QPainter &painter, int x, int y, int width);
@@ -135,6 +169,12 @@ private:
 	bool hidden{false};
 	bool muted{false};
 	bool useDisabledColors{false};
+	bool isIdleState{true};
+	bool hasActiveBars{false};
+	DrawnState lastDrawnState;
+	std::atomic<bool> effectivelyVisible{false};
+	std::atomic<bool> wakePending{false};
+	std::atomic<bool> wakeRequested{false};
 
 public:
 	explicit VolumeMeter(QWidget *parent = nullptr, obs_source_t *source = nullptr);
@@ -195,6 +235,9 @@ public:
 	virtual void resizeEvent(QResizeEvent *event) override;
 	virtual void mousePressEvent(QMouseEvent *event) override;
 	virtual void wheelEvent(QWheelEvent *event) override;
+	virtual void showEvent(QShowEvent *event) override;
+	virtual void hideEvent(QHideEvent *event) override;
+	virtual void changeEvent(QEvent *event) override;
 
 	QSize minimumSizeHint() const override;
 	QSize sizeHint() const override;
@@ -204,4 +247,5 @@ protected:
 
 private slots:
 	void onSourceDestroyed() { deleteLater(); }
+	void wakeTimer();
 };

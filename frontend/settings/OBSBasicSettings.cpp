@@ -45,6 +45,7 @@
 #include <QCompleter>
 #include <QStandardItemModel>
 
+#include <cmath>
 #include <sstream>
 
 #include "moc_OBSBasicSettings.cpp"
@@ -571,6 +572,7 @@ OBSBasicSettings::OBSBasicSettings(QWidget *parent)
 	HookWidget(ui->reconnectMaxRetries,  SCROLL_CHANGED, ADV_CHANGED);
 	HookWidget(ui->processPriority,      COMBO_CHANGED,  ADV_CHANGED);
 	HookWidget(ui->confirmOnExit,        CHECK_CHANGED,  ADV_CHANGED);
+	HookWidget(ui->lowResourceMode,      CHECK_CHANGED,  ADV_CHANGED);
 	HookWidget(ui->bindToIP,             COMBO_CHANGED,  ADV_CHANGED);
 	HookWidget(ui->ipFamily,             COMBO_CHANGED,  ADV_CHANGED);
 	HookWidget(ui->enableNewSocketLoop,  CHECK_CHANGED,  ADV_CHANGED);
@@ -2616,6 +2618,7 @@ void OBSBasicSettings::LoadAdvancedSettings()
 	bool dynBitrate = config_get_bool(main->Config(), "Output", "DynamicBitrate");
 	const char *ipFamily = config_get_string(main->Config(), "Output", "IPFamily");
 	bool confirmOnExit = config_get_bool(App()->GetUserConfig(), "General", "ConfirmOnExit");
+	bool lowResourceMode = App()->IsLowResourceMode();
 
 	loading = true;
 
@@ -2626,6 +2629,8 @@ void OBSBasicSettings::LoadAdvancedSettings()
 	}
 
 	ui->confirmOnExit->setChecked(confirmOnExit);
+	ui->lowResourceMode->setChecked(lowResourceMode);
+	ui->lowResourceMode->setToolTip(QTStr("Basic.Settings.Advanced.General.LowResourceMode.Tooltip"));
 
 	ui->filenameFormatting->setText(filename);
 	ui->overwriteIfExists->setChecked(overwriteIfExists);
@@ -3325,6 +3330,19 @@ void OBSBasicSettings::SaveAdvancedSettings()
 		config_set_bool(App()->GetUserConfig(), "General", "ConfirmOnExit", ui->confirmOnExit->isChecked());
 	}
 
+	if (WidgetChanged(ui->lowResourceMode)) {
+		bool prevEnabled = App()->IsLowResourceMode() ||
+				   config_get_bool(App()->GetUserConfig(), "General", "LowResourceMode");
+		bool enabled = ui->lowResourceMode->isChecked();
+		config_set_bool(App()->GetUserConfig(), "General", "LowResourceMode", enabled);
+		App()->SetLowResourceMode(enabled);
+
+		if (!prevEnabled && enabled && !obs_video_active() &&
+		    !config_get_bool(App()->GetUserConfig(), "General", "LowResourceModeConfigured")) {
+			OfferLowResourceDefaults();
+		}
+	}
+
 	SaveEdit(ui->filenameFormatting, "Output", "FilenameFormatting");
 	SaveEdit(ui->simpleRBPrefix, "SimpleOutput", "RecRBPrefix");
 	SaveEdit(ui->simpleRBSuffix, "SimpleOutput", "RecRBSuffix");
@@ -3365,6 +3383,311 @@ void OBSBasicSettings::SaveAdvancedSettings()
 			     QT_TO_UTF8(ui->monitoringDevice->currentText()), QT_TO_UTF8(newDevice));
 		}
 	}
+}
+
+namespace {
+struct LowResourceEncoderChoice {
+	const char *encoderId = nullptr;
+	const char *simpleEncoderId = nullptr;
+	QString displayName;
+	bool isHardware = false;
+};
+
+LowResourceEncoderChoice DetectLowResourceHardwareEncoder()
+{
+	struct HardwareCandidate {
+		const char *id;
+		const char *simpleId;
+	};
+
+	static constexpr HardwareCandidate kCandidates[] = {
+		{"obs_nvenc_h264_tex", SIMPLE_ENCODER_NVENC},
+		{"ffmpeg_nvenc", SIMPLE_ENCODER_NVENC},
+		{"h264_texture_amf", SIMPLE_ENCODER_AMD},
+#ifdef _WIN32
+		{"obs_qsv11_v2", SIMPLE_ENCODER_QSV},
+		{"obs_qsv11", SIMPLE_ENCODER_QSV},
+#else
+		{"obs_qsv11_v2", nullptr},
+		{"obs_qsv11", nullptr},
+#endif
+		{"ffmpeg_vaapi_tex", nullptr},
+		{"ffmpeg_vaapi", nullptr},
+#ifdef __APPLE__
+		{"com.apple.videotoolbox.videoencoder.ave.avc", SIMPLE_ENCODER_APPLE_H264},
+#endif
+	};
+
+	constexpr uint32_t kHiddenCaps = OBS_ENCODER_CAP_DEPRECATED | OBS_ENCODER_CAP_INTERNAL;
+
+	for (const HardwareCandidate &candidate : kCandidates) {
+		size_t idx = 0;
+		const char *type = nullptr;
+		while (obs_enum_encoder_types(idx++, &type)) {
+			if (strcmp(type, candidate.id) != 0) {
+				continue;
+			}
+			if (obs_get_encoder_type(type) != OBS_ENCODER_VIDEO) {
+				continue;
+			}
+			if ((obs_get_encoder_caps(type) & kHiddenCaps) != 0) {
+				continue;
+			}
+
+			LowResourceEncoderChoice choice;
+			choice.encoderId = candidate.id;
+			choice.simpleEncoderId = candidate.simpleId;
+			const char *name = obs_encoder_get_display_name(type);
+			choice.displayName = name ? QT_UTF8(name) : QT_UTF8(type);
+			choice.isHardware = true;
+			return choice;
+		}
+	}
+
+	return {};
+}
+
+void ComputeLowResourceOutputResolution(uint32_t baseCX, uint32_t baseCY, bool hasHardwareEncoder, uint32_t &outCX,
+					uint32_t &outCY)
+{
+	const uint32_t fallbackCX = hasHardwareEncoder ? 1920u : 1280u;
+	const uint32_t fallbackCY = hasHardwareEncoder ? 1080u : 720u;
+	const uint64_t maxPixels = uint64_t(fallbackCX) * uint64_t(fallbackCY);
+
+	if (baseCX == 0 || baseCY == 0) {
+		outCX = fallbackCX;
+		outCY = fallbackCY;
+		return;
+	}
+
+	const uint64_t basePixels = uint64_t(baseCX) * uint64_t(baseCY);
+	if (basePixels <= maxPixels) {
+		outCX = baseCX;
+		outCY = baseCY;
+		return;
+	}
+
+	const double scale = std::sqrt(double(maxPixels) / double(basePixels));
+	outCX = std::max<uint32_t>(2u, uint32_t(std::lround(double(baseCX) * scale)) & ~1u);
+	outCY = std::max<uint32_t>(2u, uint32_t(std::lround(double(baseCY) * scale)) & ~1u);
+}
+
+bool EncoderUsesRateControl(const char *encoderId)
+{
+	if (!encoderId) {
+		return false;
+	}
+	return strcmp(encoderId, "obs_x264") == 0 || strcmp(encoderId, "ffmpeg_vaapi_tex") == 0 ||
+	       strcmp(encoderId, "ffmpeg_vaapi") == 0 || strcmp(encoderId, "obs_nvenc_h264_tex") == 0 ||
+	       strcmp(encoderId, "ffmpeg_nvenc") == 0 || strcmp(encoderId, "h264_texture_amf") == 0 ||
+	       strcmp(encoderId, "obs_qsv11_v2") == 0 || strcmp(encoderId, "obs_qsv11") == 0 ||
+	       strcmp(encoderId, "com.apple.videotoolbox.videoencoder.ave.avc") == 0;
+}
+
+obs_data_t *BuildLowResourceEncoderSettings(const char *newEncoderId, obs_data_t *oldSettings,
+					    uint64_t fallbackBitrate, const char *overridePreset)
+{
+	obs_data_t *newSettings = obs_data_create();
+	OBSDataAutoRelease defaults = obs_encoder_defaults(newEncoderId);
+
+	const char *rateControl = defaults ? obs_data_get_default_string(defaults, "rate_control") : nullptr;
+	if ((!rateControl || !*rateControl) && EncoderUsesRateControl(newEncoderId)) {
+		rateControl = "CBR";
+	}
+	if (rateControl && *rateControl) {
+		obs_data_set_string(newSettings, "rate_control", rateControl);
+	}
+
+	const bool rateControlUsesBitrate = !rateControl ||
+					    (astrcmpi(rateControl, "CQP") != 0 && astrcmpi(rateControl, "CRF") != 0);
+	const bool encoderUsesBitrate = !defaults || obs_data_has_default_value(defaults, "bitrate");
+	if (rateControlUsesBitrate && encoderUsesBitrate) {
+		long long bitrate = 0;
+		if (oldSettings && obs_data_has_user_value(oldSettings, "bitrate")) {
+			bitrate = obs_data_get_int(oldSettings, "bitrate");
+		} else if (fallbackBitrate > 0) {
+			bitrate = (long long)fallbackBitrate;
+		}
+		if (bitrate >= 50 && bitrate <= 10000000) {
+			obs_data_set_int(newSettings, "bitrate", bitrate);
+		}
+	}
+
+	const bool encoderUsesKeyint = !defaults || obs_data_has_default_value(defaults, "keyint_sec");
+	if (encoderUsesKeyint && oldSettings && obs_data_has_user_value(oldSettings, "keyint_sec")) {
+		const long long keyint = obs_data_get_int(oldSettings, "keyint_sec");
+		if (keyint >= 0 && keyint <= 20) {
+			obs_data_set_int(newSettings, "keyint_sec", keyint);
+		}
+	}
+
+	if (overridePreset && *overridePreset) {
+		obs_data_set_string(newSettings, "preset", overridePreset);
+	}
+
+	return newSettings;
+}
+
+void ApplyMatchingLowResourceEncoderUpdates(const char *encoderId, obs_data_t *settings, uint64_t simpleBitrate,
+					    const char *overridePreset)
+{
+	OBSDataAutoRelease defaults = obs_encoder_defaults(encoderId);
+	const bool encoderUsesBitrate = !defaults || obs_data_has_default_value(defaults, "bitrate");
+	if (encoderUsesBitrate && simpleBitrate >= 50 && simpleBitrate <= 10000000) {
+		obs_data_set_int(settings, "bitrate", (long long)simpleBitrate);
+	}
+	if (overridePreset && *overridePreset) {
+		obs_data_set_string(settings, "preset", overridePreset);
+	}
+}
+
+void ApplySimpleLowResourceEncoder(config_t *cfg, const char *targetSimpleEncoder, const char *overridePreset)
+{
+	const char *prevEncoder = config_get_string(cfg, "SimpleOutput", "StreamEncoder");
+	const bool encoderChanged = !prevEncoder || strcmp(prevEncoder, targetSimpleEncoder) != 0;
+
+	if (!encoderChanged) {
+		if (overridePreset && *overridePreset) {
+			config_set_string(cfg, "SimpleOutput", "Preset", overridePreset);
+		}
+		return;
+	}
+
+	config_set_string(cfg, "SimpleOutput", "StreamEncoder", targetSimpleEncoder);
+
+	const uint64_t bitrate = config_get_uint(cfg, "SimpleOutput", "VBitrate");
+	if (bitrate < 50) {
+		config_set_uint(cfg, "SimpleOutput", "VBitrate", 6000);
+	}
+
+	config_set_bool(cfg, "SimpleOutput", "UseAdvanced", false);
+
+	const char *presetKey = nullptr;
+	const char *defaultPreset = nullptr;
+	if (strcmp(targetSimpleEncoder, SIMPLE_ENCODER_QSV) == 0) {
+		presetKey = "QSVPreset";
+		defaultPreset = "balanced";
+	} else if (strcmp(targetSimpleEncoder, SIMPLE_ENCODER_NVENC) == 0) {
+		presetKey = "NVENCPreset2";
+		defaultPreset = "p5";
+	} else if (strcmp(targetSimpleEncoder, SIMPLE_ENCODER_AMD) == 0) {
+		presetKey = "AMDPreset";
+		defaultPreset = "balanced";
+	} else if (strcmp(targetSimpleEncoder, SIMPLE_ENCODER_X264) == 0) {
+		presetKey = "Preset";
+		defaultPreset = (overridePreset && *overridePreset) ? overridePreset : "superfast";
+	}
+
+	if (presetKey && defaultPreset) {
+		const char *curPreset = config_get_string(cfg, "SimpleOutput", presetKey);
+		if ((overridePreset && *overridePreset) || !curPreset || !*curPreset) {
+			config_set_string(cfg, "SimpleOutput", presetKey, defaultPreset);
+		}
+	}
+}
+} // namespace
+
+void OBSBasicSettings::OfferLowResourceDefaults()
+{
+	config_set_bool(App()->GetUserConfig(), "General", "LowResourceModeConfigured", true);
+
+	const uint32_t baseCX = (uint32_t)config_get_uint(main->Config(), "Video", "BaseCX");
+	const uint32_t baseCY = (uint32_t)config_get_uint(main->Config(), "Video", "BaseCY");
+	const LowResourceEncoderChoice encoder = DetectLowResourceHardwareEncoder();
+
+	uint32_t outCX = 0;
+	uint32_t outCY = 0;
+	ComputeLowResourceOutputResolution(baseCX, baseCY, encoder.isHardware, outCX, outCY);
+
+	const char *outputMode = config_get_string(main->Config(), "Output", "Mode");
+	const bool isAdvancedMode = outputMode && astrcmpi(outputMode, "Advanced") == 0;
+
+	QString promptText;
+	if (encoder.isHardware) {
+		QString encoderLabel = encoder.displayName;
+		if (!isAdvancedMode && !encoder.simpleEncoderId) {
+			encoderLabel += QTStr("Basic.Settings.Advanced.General.LowResourceMode.Confirm.AdvancedSuffix");
+		}
+		promptText = QTStr("Basic.Settings.Advanced.General.LowResourceMode.Confirm.HardwareText")
+				     .arg(outCX)
+				     .arg(outCY)
+				     .arg(encoderLabel);
+	} else {
+		promptText = QTStr("Basic.Settings.Advanced.General.LowResourceMode.Confirm.SoftwareText")
+				     .arg(outCX)
+				     .arg(outCY);
+	}
+
+	const QMessageBox::StandardButton reply = OBSMessageBox::question(
+		this, QTStr("Basic.Settings.Advanced.General.LowResourceMode.Confirm.Title"), promptText,
+		QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+
+	if (reply != QMessageBox::Yes) {
+		return;
+	}
+
+	config_set_uint(main->Config(), "Video", "FPSType", 0);
+	config_set_string(main->Config(), "Video", "FPSCommon", "30");
+	config_set_uint(main->Config(), "Video", "OutputCX", outCX);
+	config_set_uint(main->Config(), "Video", "OutputCY", outCY);
+
+	const auto applyAdvancedEncoder = [&](const char *targetEncoderId, const char *overridePreset) {
+		const char *prevAdvEncoder = config_get_string(main->Config(), "AdvOut", "Encoder");
+		const bool switchingFromSimple = !isAdvancedMode;
+		const bool advEncoderMatches = prevAdvEncoder && strcmp(prevAdvEncoder, targetEncoderId) == 0;
+		const uint64_t simpleBitrate =
+			switchingFromSimple ? config_get_uint(main->Config(), "SimpleOutput", "VBitrate") : 0;
+
+		config_set_string(main->Config(), "Output", "Mode", "Advanced");
+		config_set_string(main->Config(), "AdvOut", "Encoder", targetEncoderId);
+
+		const OBSProfile &currentProfile = main->GetCurrentProfile();
+		const std::filesystem::path encPath = currentProfile.path / "streamEncoder.json";
+
+		if (advEncoderMatches) {
+			const bool hasPreset = overridePreset && *overridePreset;
+			if (!switchingFromSimple && !hasPreset) {
+				return;
+			}
+			OBSDataAutoRelease encSettings =
+				obs_data_create_from_json_file_safe(encPath.u8string().c_str(), "bak");
+			if (!encSettings) {
+				encSettings = obs_data_create();
+			}
+			ApplyMatchingLowResourceEncoderUpdates(targetEncoderId, encSettings, simpleBitrate,
+							       overridePreset);
+			if (!obs_data_save_json_safe(encSettings, encPath.u8string().c_str(), "tmp", "bak")) {
+				blog(LOG_WARNING, "Failed to save %s settings to streamEncoder.json", targetEncoderId);
+			}
+			return;
+		}
+
+		OBSDataAutoRelease oldSettings =
+			switchingFromSimple ? nullptr
+					    : obs_data_create_from_json_file_safe(encPath.u8string().c_str(), "bak");
+
+		OBSDataAutoRelease newSettings =
+			BuildLowResourceEncoderSettings(targetEncoderId, oldSettings, simpleBitrate, overridePreset);
+		if (!obs_data_save_json_safe(newSettings, encPath.u8string().c_str(), "tmp", "bak")) {
+			blog(LOG_WARNING, "Failed to save %s defaults to streamEncoder.json", targetEncoderId);
+		}
+	};
+
+	if (encoder.isHardware) {
+		if (!isAdvancedMode && encoder.simpleEncoderId) {
+			ApplySimpleLowResourceEncoder(main->Config(), encoder.simpleEncoderId, nullptr);
+		} else {
+			applyAdvancedEncoder(encoder.encoderId, nullptr);
+		}
+	} else {
+		if (isAdvancedMode) {
+			applyAdvancedEncoder("obs_x264", "superfast");
+		} else {
+			ApplySimpleLowResourceEncoder(main->Config(), SIMPLE_ENCODER_X264, "superfast");
+		}
+	}
+
+	lowResourceDefaultsApplied = true;
 }
 
 static inline const char *OutputModeFromIdx(int idx)
@@ -3798,6 +4121,12 @@ void OBSBasicSettings::SaveSettings()
 	}
 	if (videoChanged || advancedChanged) {
 		main->ResetVideo();
+	}
+	if (lowResourceDefaultsApplied) {
+		lowResourceDefaultsApplied = false;
+		main->ResetOutputs();
+		LoadVideoSettings();
+		LoadOutputSettings();
 	}
 
 	config_save_safe(main->Config(), "tmp", nullptr);

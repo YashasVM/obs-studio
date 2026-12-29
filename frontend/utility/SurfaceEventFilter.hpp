@@ -20,6 +20,9 @@ protected:
 		QPlatformSurfaceEvent *surfaceEvent;
 
 		switch (event->type()) {
+		case QEvent::Expose:
+			display->UpdateDisplayVisibility();
+			break;
 		case QEvent::PlatformSurface:
 			surfaceEvent = static_cast<QPlatformSurfaceEvent *>(event);
 

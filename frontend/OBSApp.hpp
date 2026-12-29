@@ -35,6 +35,7 @@
 #include <QUuid>
 
 #include <array>
+#include <atomic>
 #include <deque>
 #include <functional>
 #include <string>
@@ -83,6 +84,7 @@ private:
 	bool branches_loaded = false;
 
 	bool libobs_initialized = false;
+	std::atomic<bool> lowResourceMode{false};
 
 	os_inhibit_t *sleepInhibitor = nullptr;
 	int sleepInhibitRefs = 0;
@@ -196,6 +198,8 @@ public:
 	bool IsPortableMode();
 	bool IsUpdaterDisabled();
 	bool IsMissingFilesCheckDisabled();
+	inline bool IsLowResourceMode() const { return lowResourceMode.load(std::memory_order_relaxed); }
+	void SetLowResourceMode(bool enable);
 
 	const char *InputAudioSource() const;
 	const char *OutputAudioSource() const;
@@ -254,6 +258,7 @@ public slots:
 signals:
 	void logLineAdded(int logLevel, const QString &message);
 	void StyleChanged();
+	void LowResourceModeChanged(bool enabled);
 
 	void logUploadFinished(OBS::LogFileType, const QString &fileUrl);
 	void logUploadFailed(OBS::LogFileType, const QString &errorMessage);

@@ -105,6 +105,7 @@ private:
 	bool a11yChanged = false;
 	bool appearanceChanged = false;
 	bool advancedChanged = false;
+	bool lowResourceDefaultsApplied = false;
 	int pageIndex = 0;
 	bool loading = true;
 	bool forceAuthReload = false;
@@ -336,6 +337,7 @@ private:
 	void SaveA11ySettings();
 	void SaveAppearanceSettings();
 	void SaveAdvancedSettings();
+	void OfferLowResourceDefaults();
 	void SaveSettings();
 
 	void SearchHotkeys(const QString &text, obs_key_combination_t filterCombo);

@@ -2,10 +2,12 @@
 
 #include <obs.hpp>
 
+#include <QPointer>
 #include <QTimer>
 #include <QWidget>
 
 class Ui_MediaControls;
+class QWindow;
 
 class MediaControls : public QWidget {
 	Q_OBJECT
@@ -20,10 +22,19 @@ private:
 	bool prevPaused = false;
 	bool countDownTimer = false;
 	bool isSlideshow = false;
+	int lastTimerSec = -1;
+	int lastDurationSec = -1;
+	bool lastCountDownTimer = false;
+	QPointer<QWidget> watchedWindow;
+	QPointer<QWindow> watchedNativeWindow;
 
 	QString FormatSeconds(int totalSeconds);
 	void StartMediaTimer();
 	void StopMediaTimer();
+	bool IsEffectivelyVisible() const;
+	void SyncMediaTimerToVisibility();
+	void InvalidateLabelCache();
+	void UpdateLabelsForTime(int64_t timeMs, int64_t durationMs);
 	void RefreshControls();
 	void SetScene(OBSScene scene);
 	int64_t GetSliderTime(int val);
@@ -76,4 +87,10 @@ public:
 	OBSSource GetSource();
 	void SetSource(OBSSource newSource);
 	bool MediaPaused();
+
+protected:
+	void showEvent(QShowEvent *event) override;
+	void hideEvent(QHideEvent *event) override;
+	void changeEvent(QEvent *event) override;
+	bool eventFilter(QObject *obj, QEvent *event) override;
 };

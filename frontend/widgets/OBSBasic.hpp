@@ -807,6 +807,9 @@ private:
 	gs_vertbuffer_t *boxRight = nullptr;
 	gs_vertbuffer_t *boxBottom = nullptr;
 	gs_vertbuffer_t *circle = nullptr;
+	gs_effect_t *backdropSolidEffect = nullptr;
+	gs_eparam_t *backdropSolidColorParam = nullptr;
+	gs_technique_t *backdropSolidTech = nullptr;
 
 	gs_vertbuffer_t *actionSafeMargin = nullptr;
 	gs_vertbuffer_t *graphicsSafeMargin = nullptr;
