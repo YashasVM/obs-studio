@@ -32,6 +32,7 @@ extern "C" {
 
 void v4l2_defaults(obs_data_t *settings);
 obs_properties_t *v4l2_input_properties(obs_source_t *source, bool encoded_only);
+char *v4l2_stable_device_path(int_fast32_t dev, const char *fallback);
 
 /**
  * Data structure for mapped buffers

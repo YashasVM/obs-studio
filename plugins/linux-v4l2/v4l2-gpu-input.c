@@ -1,11 +1,11 @@
 #include <errno.h>
 #include <fcntl.h>
-#include <glob.h>
 #include <limits.h>
 #include <math.h>
 #include <poll.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/eventfd.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
 #include <libavutil/hwcontext_vaapi.h>
@@ -20,12 +20,20 @@
 
 #define blog(level, msg, ...) blog(level, "v4l2-gpu-input: " msg, ##__VA_ARGS__)
 
+#define V4L2_GPU_QUEUE_CAP 3
+
 enum capture_event {
 	CAPTURE_LOST = -1,
 	CAPTURE_TIMEOUT = 0,
 	CAPTURE_READY,
 	CAPTURE_WAKE,
 	CAPTURE_FORMAT_CHANGED,
+};
+
+enum stream_exit {
+	STREAM_EXIT_RETRY = 0,
+	STREAM_EXIT_RESTART_NOW,
+	STREAM_EXIT_RESTART_BACKOFF,
 };
 
 struct capture_settings {
@@ -43,13 +51,41 @@ struct capture_settings {
 	bool keep_active;
 };
 
+struct capture_format_state {
+	int format;
+	int64_t resolution;
+	int64_t framerate;
+	bool has_std;
+	v4l2_std_id std_id;
+	bool has_dv_timings;
+	struct v4l2_dv_timings dv_timings;
+};
+
+struct v4l2_paced_frame {
+	AVFrame *frame;
+	int64_t capture_ns;
+	int64_t enqueue_ns;
+	uint64_t seq;
+};
+
+struct v4l2_frame_pacer {
+	bool anchored;
+	bool has_delay;
+	int64_t delay_ns;
+	int64_t lead_ema_ns;
+	int64_t last_tick_ns;
+	int64_t period_ns;
+	uint64_t last_observed_seq;
+	unsigned int empty_ticks;
+};
+
 struct v4l2_gpu_input {
 	obs_source_t *source;
 	pthread_t thread;
 	int wake_fd;
 	char *default_node;
 
-	/* The lock protects settings, worker control, and the one-frame mailbox. */
+	/* The lock protects settings, worker control, and the pacing queue. */
 	pthread_mutex_t lock;
 	struct capture_settings settings;
 	uint64_t generation;
@@ -57,9 +93,12 @@ struct v4l2_gpu_input {
 	bool stopping;
 	bool force_software;
 	bool reset_pool;
-	AVFrame *newest;
+	struct v4l2_paced_frame queue[V4L2_GPU_QUEUE_CAP];
+	size_t queue_count;
+	uint64_t next_seq;
 
-	/* OBS owns graphics state. Sizes can also be read by other OBS threads. */
+	/* OBS owns graphics and pacer state. Sizes can also be read by other OBS threads. */
+	struct v4l2_frame_pacer pacer;
 	struct v4l2_gpu_render *render;
 	bool clear_render;
 	bool clear_pool;
@@ -83,6 +122,171 @@ static void wake_capture(const struct v4l2_gpu_input *input)
 	}
 }
 
+static int restart_backoff_ms(unsigned int failures)
+{
+	const unsigned int shift = failures > 4 ? 4 : failures;
+	const int delay = 250 << shift;
+	return delay > 2000 ? 2000 : delay;
+}
+
+static int64_t v4l2_buffer_timestamp_ns(const struct v4l2_buffer *buffer, int64_t fallback_ns)
+{
+	if (buffer->timestamp.tv_sec < 0 || buffer->timestamp.tv_usec < 0 ||
+	    (buffer->timestamp.tv_sec == 0 && buffer->timestamp.tv_usec == 0))
+		return fallback_ns;
+	return (int64_t)buffer->timestamp.tv_sec * 1000000000LL + (int64_t)buffer->timestamp.tv_usec * 1000LL;
+}
+
+static void v4l2_pacer_reset(struct v4l2_frame_pacer *pacer)
+{
+	memset(pacer, 0, sizeof(*pacer));
+}
+
+static AVFrame *v4l2_queue_push(struct v4l2_paced_frame queue[V4L2_GPU_QUEUE_CAP], size_t *count, uint64_t *next_seq,
+				AVFrame *frame, int64_t capture_ns, int64_t enqueue_ns)
+{
+	AVFrame *dropped = NULL;
+	if (*count >= V4L2_GPU_QUEUE_CAP) {
+		dropped = queue[0].frame;
+		memmove(&queue[0], &queue[1], sizeof(queue[0]) * (V4L2_GPU_QUEUE_CAP - 1));
+		*count = V4L2_GPU_QUEUE_CAP - 1;
+	}
+	queue[*count] = (struct v4l2_paced_frame){
+		.frame = frame,
+		.capture_ns = capture_ns,
+		.enqueue_ns = enqueue_ns,
+		.seq = ++(*next_seq),
+	};
+	(*count)++;
+	return dropped;
+}
+
+static size_t v4l2_queue_drain(struct v4l2_paced_frame queue[V4L2_GPU_QUEUE_CAP], size_t *count,
+			       AVFrame *out[V4L2_GPU_QUEUE_CAP])
+{
+	const size_t n = *count;
+	for (size_t i = 0; i < n; i++)
+		out[i] = queue[i].frame;
+	*count = 0;
+	return n;
+}
+
+static void free_frame_batch(AVFrame *frames[V4L2_GPU_QUEUE_CAP], size_t count)
+{
+	for (size_t i = 0; i < count; i++)
+		av_frame_free(&frames[i]);
+}
+
+static void v4l2_pacer_observe(struct v4l2_frame_pacer *pacer, const struct v4l2_paced_frame *queue, size_t count)
+{
+	for (size_t i = 0; i < count; i++) {
+		if (pacer->has_delay && queue[i].seq <= pacer->last_observed_seq)
+			continue;
+		const int64_t sample = queue[i].enqueue_ns - queue[i].capture_ns;
+		if (!pacer->has_delay || llabs(sample - pacer->delay_ns) > 500000000LL) {
+			pacer->delay_ns = sample;
+			pacer->has_delay = true;
+			pacer->anchored = false;
+		} else {
+			pacer->delay_ns += (sample - pacer->delay_ns) / 32;
+		}
+		pacer->last_observed_seq = queue[i].seq;
+	}
+}
+
+static AVFrame *v4l2_pacer_select(struct v4l2_frame_pacer *pacer, struct v4l2_paced_frame queue[V4L2_GPU_QUEUE_CAP],
+				  size_t *count, int64_t now_ns, int64_t nominal_period_ns,
+				  AVFrame *dropped[V4L2_GPU_QUEUE_CAP], size_t *dropped_count)
+{
+	*dropped_count = 0;
+	int64_t period = nominal_period_ns;
+	if (period < 1000000LL || period > 250000000LL)
+		period = 33333333LL;
+	if (!pacer->period_ns)
+		pacer->period_ns = period;
+	else
+		pacer->period_ns += (period - pacer->period_ns) / 16;
+	const int64_t frame_period = pacer->period_ns;
+
+	if (pacer->last_tick_ns > 0) {
+		const int64_t dt = now_ns - pacer->last_tick_ns;
+		if (dt < 0 || dt > 250000000LL)
+			pacer->anchored = false;
+	}
+	pacer->last_tick_ns = now_ns;
+
+	if (*count == 0) {
+		if (pacer->anchored) {
+			pacer->empty_ticks++;
+			pacer->lead_ema_ns += frame_period;
+			if (pacer->empty_ticks >= 4)
+				pacer->anchored = false;
+		}
+		return NULL;
+	}
+
+	pacer->empty_ticks = 0;
+	v4l2_pacer_observe(pacer, queue, *count);
+
+	if (!pacer->anchored) {
+		const int64_t wait_ns = now_ns - queue[0].enqueue_ns;
+		if (*count == 1 && wait_ns < frame_period / 2)
+			return NULL;
+		while (*count >= V4L2_GPU_QUEUE_CAP) {
+			dropped[(*dropped_count)++] = queue[0].frame;
+			memmove(&queue[0], &queue[1], sizeof(queue[0]) * (*count - 1));
+			(*count)--;
+		}
+		AVFrame *selected = queue[0].frame;
+		pacer->lead_ema_ns = now_ns - (queue[0].capture_ns + pacer->delay_ns);
+		pacer->anchored = true;
+		memmove(&queue[0], &queue[1], sizeof(queue[0]) * (*count - 1));
+		(*count)--;
+		return selected;
+	}
+
+	int64_t lead0 = now_ns - (queue[0].capture_ns + pacer->delay_ns);
+	if (lead0 > 4 * frame_period || lead0 < -4 * frame_period) {
+		while (*count > 1) {
+			dropped[(*dropped_count)++] = queue[0].frame;
+			memmove(&queue[0], &queue[1], sizeof(queue[0]) * (*count - 1));
+			(*count)--;
+		}
+		AVFrame *selected = queue[0].frame;
+		pacer->lead_ema_ns = now_ns - (queue[0].capture_ns + pacer->delay_ns);
+		*count = 0;
+		return selected;
+	}
+
+	pacer->lead_ema_ns += (lead0 - pacer->lead_ema_ns) / 8;
+
+	const int64_t low_water = (frame_period * 20) / 100;
+	const int64_t high_water = (frame_period * 180) / 100;
+
+	if (*count < V4L2_GPU_QUEUE_CAP && (pacer->lead_ema_ns < low_water || lead0 < -(frame_period * 45) / 100)) {
+		pacer->lead_ema_ns += frame_period;
+		return NULL;
+	}
+
+	while (*count >= 2) {
+		lead0 = now_ns - (queue[0].capture_ns + pacer->delay_ns);
+		if (*count >= V4L2_GPU_QUEUE_CAP || pacer->lead_ema_ns > high_water ||
+		    lead0 > (frame_period * 195) / 100) {
+			dropped[(*dropped_count)++] = queue[0].frame;
+			memmove(&queue[0], &queue[1], sizeof(queue[0]) * (*count - 1));
+			(*count)--;
+			pacer->lead_ema_ns -= frame_period;
+		} else {
+			break;
+		}
+	}
+
+	AVFrame *selected = queue[0].frame;
+	memmove(&queue[0], &queue[1], sizeof(queue[0]) * (*count - 1));
+	(*count)--;
+	return selected;
+}
+
 static enum capture_event wait_capture(const struct v4l2_gpu_input *input, int device, int timeout)
 {
 	struct pollfd fds[] = {{.fd = input->wake_fd, .events = POLLIN}, {.fd = device, .events = POLLIN | POLLPRI}};
@@ -99,11 +303,62 @@ static enum capture_event wait_capture(const struct v4l2_gpu_input *input, int d
 	if (result < 0 || (fds[1].revents & (POLLERR | POLLHUP | POLLNVAL)))
 		return CAPTURE_LOST;
 	if (fds[1].revents & POLLPRI) {
-		struct v4l2_event event = {0};
-		if (v4l2_ioctl(device, VIDIOC_DQEVENT, &event) == 0 && event.type == V4L2_EVENT_SOURCE_CHANGE)
+		struct v4l2_event event;
+		bool source_changed = false;
+		for (int i = 0; i < 64; i++) {
+			memset(&event, 0, sizeof(event));
+			if (v4l2_ioctl(device, VIDIOC_DQEVENT, &event) < 0)
+				break;
+			if (event.type == V4L2_EVENT_SOURCE_CHANGE)
+				source_changed = true;
+		}
+		if (source_changed)
 			return CAPTURE_FORMAT_CHANGED;
 	}
 	return fds[1].revents & POLLIN ? CAPTURE_READY : CAPTURE_TIMEOUT;
+}
+
+static bool dv_timings_differ(const struct v4l2_dv_timings *a, const struct v4l2_dv_timings *b)
+{
+	if (a->type != b->type)
+		return true;
+	if (a->type != V4L2_DV_BT_656_1120)
+		return memcmp(a, b, sizeof(*a)) != 0;
+	return a->bt.width != b->bt.width || a->bt.height != b->bt.height || a->bt.interlaced != b->bt.interlaced ||
+	       a->bt.pixelclock != b->bt.pixelclock;
+}
+
+static bool device_format_changed(int dev, const struct capture_format_state *active)
+{
+	struct v4l2_format fmt = {.type = V4L2_BUF_TYPE_VIDEO_CAPTURE};
+	if (v4l2_ioctl(dev, VIDIOC_G_FMT, &fmt) == 0) {
+		const int64_t res = v4l2_pack_tuple(fmt.fmt.pix.width, fmt.fmt.pix.height);
+		if ((int)fmt.fmt.pix.pixelformat != active->format || res != active->resolution)
+			return true;
+	}
+
+	struct v4l2_streamparm parm = {.type = V4L2_BUF_TYPE_VIDEO_CAPTURE};
+	if (v4l2_ioctl(dev, VIDIOC_G_PARM, &parm) == 0) {
+		const int64_t fps = v4l2_pack_tuple(parm.parm.capture.timeperframe.numerator,
+						    parm.parm.capture.timeperframe.denominator);
+		if (fps && fps != active->framerate)
+			return true;
+	}
+
+	if (active->has_dv_timings) {
+		struct v4l2_dv_timings queried = {0};
+		if (v4l2_ioctl(dev, VIDIOC_QUERY_DV_TIMINGS, &queried) == 0 &&
+		    dv_timings_differ(&queried, &active->dv_timings))
+			return true;
+	}
+
+	if (active->has_std) {
+		v4l2_std_id queried = 0;
+		if (v4l2_ioctl(dev, VIDIOC_QUERYSTD, &queried) == 0 && queried != active->std_id)
+			return true;
+	}
+
+	return false;
 }
 
 static bool stream_current(struct v4l2_gpu_input *input, uint64_t generation)
@@ -114,8 +369,10 @@ static bool stream_current(struct v4l2_gpu_input *input, uint64_t generation)
 	return current;
 }
 
-static int open_capture(struct capture_settings *settings, struct v4l2_buffer_data *buffers)
+static int open_capture(struct capture_settings *settings, struct v4l2_buffer_data *buffers,
+			struct capture_format_state *active_fmt)
 {
+	memset(active_fmt, 0, sizeof(*active_fmt));
 	const int dev = v4l2_open(settings->device, O_RDWR | O_NONBLOCK | O_CLOEXEC);
 	if (dev < 0)
 		return -1;
@@ -151,6 +408,14 @@ static int open_capture(struct capture_settings *settings, struct v4l2_buffer_da
 	    !encoded_format(settings->format) || v4l2_set_framerate(dev, &settings->framerate) < 0 ||
 	    v4l2_create_mmap(dev, buffers) < 0)
 		goto fail;
+
+	active_fmt->format = settings->format;
+	active_fmt->resolution = settings->resolution;
+	active_fmt->framerate = settings->framerate;
+	if (caps & V4L2_IN_CAP_STD)
+		active_fmt->has_std = v4l2_ioctl(dev, VIDIOC_G_STD, &active_fmt->std_id) == 0;
+	if (caps & V4L2_IN_CAP_DV_TIMINGS)
+		active_fmt->has_dv_timings = v4l2_ioctl(dev, VIDIOC_G_DV_TIMINGS, &active_fmt->dv_timings) == 0;
 
 	struct v4l2_event_subscription subscription = {.type = V4L2_EVENT_SOURCE_CHANGE};
 	v4l2_ioctl(dev, VIDIOC_SUBSCRIBE_EVENT, &subscription);
@@ -192,8 +457,8 @@ static bool open_decoder(struct v4l2_decoder *decoder, int format, const char *r
 
 	decoder->context->get_format = select_format;
 	decoder->context->flags2 |= AV_CODEC_FLAG2_FAST;
-	/* Make room for the mailbox, the displayed frame and outstanding GL reads. */
-	decoder->context->extra_hw_frames = 6;
+	/* Room for the 3-slot pacing queue, displayed frame, 3 retired GL frames and decode in flight. */
+	decoder->context->extra_hw_frames = 10;
 	if (render_node && *render_node) {
 		const int result = av_hwdevice_ctx_create(&decoder->context->hw_device_ctx, AV_HWDEVICE_TYPE_VAAPI,
 							  render_node, NULL, 0);
@@ -230,18 +495,29 @@ static void set_frame_color(AVFrame *frame, const struct capture_settings *setti
 		frame->color_range = jpeg ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
 }
 
-static void publish_frame(struct v4l2_gpu_input *input, uint64_t generation, AVFrame *frame)
+static void publish_frame(struct v4l2_gpu_input *input, uint64_t generation, AVFrame *frame, int64_t capture_ns,
+			  int64_t enqueue_ns)
 {
+	AVFrame *to_free[V4L2_GPU_QUEUE_CAP];
+	size_t free_count = 0;
+
 	pthread_mutex_lock(&input->lock);
 	if (!input->stopping && input->generation == generation) {
-		AVFrame *old = input->newest;
-		input->newest = frame;
-		frame = old;
-		if (!input->newest)
+		if (frame) {
+			AVFrame *dropped = v4l2_queue_push(input->queue, &input->queue_count, &input->next_seq, frame,
+							   capture_ns, enqueue_ns);
+			frame = NULL;
+			if (dropped)
+				to_free[free_count++] = dropped;
+		} else {
+			free_count = v4l2_queue_drain(input->queue, &input->queue_count, to_free);
 			input->reset_pool = true;
+		}
 	}
 	pthread_mutex_unlock(&input->lock);
+
 	av_frame_free(&frame);
+	free_frame_batch(to_free, free_count);
 }
 
 static bool sync_surface(const AVFrame *frame)
@@ -270,6 +546,7 @@ static AVFrame *software_frame(SwsContext **scaler, const AVFrame *frame)
 	output->color_range = AVCOL_RANGE_JPEG;
 	output->color_primaries = frame->color_primaries;
 	output->color_trc = frame->color_trc;
+	output->pts = frame->pts;
 	if (sws_scale_frame(*scaler, output, frame) < 0)
 		av_frame_free(&output);
 	return output;
@@ -296,11 +573,14 @@ static int receive_latest(struct v4l2_decoder *decoder, AVFrame **newest)
 static bool read_capture(struct v4l2_gpu_input *input, uint64_t generation, int dev,
 			 const struct v4l2_buffer_data *buffers, const struct capture_settings *settings,
 			 struct v4l2_decoder *decoder, SwsContext **scaler, unsigned int *hardware_errors,
-			 bool *software_logged)
+			 bool *software_logged, bool *got_good_frame, bool *force_software_now)
 {
 	struct v4l2_buffer buffer = {.type = V4L2_BUF_TYPE_VIDEO_CAPTURE, .memory = V4L2_MEMORY_MMAP};
 	if (v4l2_ioctl(dev, VIDIOC_DQBUF, &buffer) < 0)
 		return errno == EAGAIN || errno == EINTR;
+
+	const int64_t dq_ns = (int64_t)os_gettime_ns();
+	const int64_t capture_ns = v4l2_buffer_timestamp_ns(&buffer, dq_ns);
 
 	AVFrame *newest = NULL;
 	int sent = AVERROR(EAGAIN);
@@ -309,6 +589,7 @@ static bool read_capture(struct v4l2_gpu_input *input, uint64_t generation, int 
 		/* FFmpeg takes its own reference to the compressed packet. */
 		decoder->packet->data = buffers->info[buffer.index].start;
 		decoder->packet->size = buffer.bytesused;
+		decoder->packet->pts = capture_ns;
 		sent = avcodec_send_packet(decoder->context, decoder->packet);
 		if (sent == AVERROR(EAGAIN)) {
 			receive_latest(decoder, &newest);
@@ -328,11 +609,24 @@ static bool read_capture(struct v4l2_gpu_input *input, uint64_t generation, int 
 	}
 
 	set_frame_color(newest, settings);
+	if (newest->format == AV_PIX_FMT_VAAPI && !v4l2_gpu_render_supports_color(newest)) {
+		const char *spc_name = av_color_space_name(newest->colorspace);
+		const char *trc_name = av_color_transfer_name(newest->color_trc);
+		blog(LOG_WARNING,
+		     "VAAPI GPU path does not support colorimetry (%s / %s), restarting with software decoding",
+		     spc_name ? spc_name : "unknown", trc_name ? trc_name : "unknown");
+		av_frame_free(&newest);
+		*force_software_now = true;
+		return false;
+	}
+
 	if (newest->format == AV_PIX_FMT_VAAPI && !sync_surface(newest)) {
 		av_frame_free(&newest);
 		return ++*hardware_errors < 5;
 	}
 	*hardware_errors = 0;
+
+	const int64_t frame_capture_ns = newest->pts != AV_NOPTS_VALUE ? newest->pts : capture_ns;
 	if (newest->format != AV_PIX_FMT_VAAPI) {
 		if (decoder->context->hw_device_ctx && !*software_logged) {
 			blog(LOG_WARNING, "VAAPI cannot decode the selected stream format, using software decoding");
@@ -342,49 +636,32 @@ static bool read_capture(struct v4l2_gpu_input *input, uint64_t generation, int 
 		av_frame_free(&newest);
 		newest = rgb;
 	}
-	if (newest)
-		publish_frame(input, generation, newest);
+	if (newest) {
+		*got_good_frame = true;
+		publish_frame(input, generation, newest, frame_capture_ns, (int64_t)os_gettime_ns());
+	}
 	return true;
 }
 
-static char *find_device_link(int dev)
-{
-	struct stat device;
-	if (fstat(dev, &device) < 0)
-		return NULL;
-
-	glob_t links = {0};
-	char *path = NULL;
-	if (glob("/dev/v4l/by-*/*", 0, NULL, &links) == 0) {
-		for (size_t i = 0; i < links.gl_pathc; i++) {
-			struct stat candidate;
-			if (stat(links.gl_pathv[i], &candidate) == 0 && candidate.st_rdev == device.st_rdev) {
-				path = bstrdup(links.gl_pathv[i]);
-				break;
-			}
-		}
-	}
-	globfree(&links);
-	return path;
-}
-
-static bool capture_stream(struct v4l2_gpu_input *input, struct capture_settings *settings, uint64_t generation,
-			   bool force_software, bool *waiting_for_device, char **device_link)
+static enum stream_exit capture_stream(struct v4l2_gpu_input *input, struct capture_settings *settings,
+				       uint64_t generation, bool force_software, bool *waiting_for_device,
+				       bool *got_good_frame)
 {
 	struct v4l2_buffer_data buffers = {0};
 	struct v4l2_decoder decoder = {0};
+	struct capture_format_state active_fmt = {0};
 	SwsContext *scaler = NULL;
-	const int dev = open_capture(settings, &buffers);
+	*got_good_frame = false;
+
+	const int dev = open_capture(settings, &buffers, &active_fmt);
 	if (dev < 0) {
 		if (!*waiting_for_device)
 			blog(LOG_WARNING, "Waiting for %s with a supported capture format", settings->device);
 		*waiting_for_device = true;
-		return false;
+		return STREAM_EXIT_RETRY;
 	}
 
-	if (!*device_link)
-		*device_link = find_device_link(dev);
-	bool restart_now = false;
+	enum stream_exit exit_reason = STREAM_EXIT_RETRY;
 	const char *render_node = *settings->render_node ? settings->render_node : input->default_node;
 	if (!open_decoder(&decoder, settings->format, force_software ? NULL : render_node) ||
 	    v4l2_start_capture(dev, &buffers) < 0) {
@@ -403,39 +680,47 @@ static bool capture_stream(struct v4l2_gpu_input *input, struct capture_settings
 	const int timeout = (int)fmin(fmax(timeout_ms, 1.0), 4000.0);
 	unsigned int hardware_errors = 0;
 	bool software_logged = false;
+	bool force_software_now = false;
+
 	while (stream_current(input, generation)) {
 		const enum capture_event result = wait_capture(input, dev, timeout);
 		if (!stream_current(input, generation))
 			break;
 		if (result == CAPTURE_FORMAT_CHANGED) {
-			restart_now = true;
+			if (!device_format_changed(dev, &active_fmt)) {
+				blog(LOG_DEBUG, "Ignoring unchanged source-change event on %s", settings->device);
+				continue;
+			}
+			exit_reason = *got_good_frame ? STREAM_EXIT_RESTART_NOW : STREAM_EXIT_RESTART_BACKOFF;
 			break;
 		}
 		if (result == CAPTURE_LOST || (result == CAPTURE_TIMEOUT && settings->auto_reset))
 			break;
 		if (result == CAPTURE_READY &&
 		    !read_capture(input, generation, dev, &buffers, settings, &decoder, &scaler, &hardware_errors,
-				  &software_logged))
+				  &software_logged, got_good_frame, &force_software_now))
 			break;
 	}
 	v4l2_stop_capture(dev);
 
-	if (hardware_errors >= 5) {
+	if (force_software_now || hardware_errors >= 5) {
 		pthread_mutex_lock(&input->lock);
 		if (input->generation == generation)
 			input->force_software = true;
 		pthread_mutex_unlock(&input->lock);
-		blog(LOG_WARNING, "VAAPI repeatedly failed to decode or synchronize frames, using software decoding");
-		restart_now = true;
+		if (hardware_errors >= 5)
+			blog(LOG_WARNING,
+			     "VAAPI repeatedly failed to decode or synchronize frames, using software decoding");
+		exit_reason = STREAM_EXIT_RESTART_NOW;
 	}
-	publish_frame(input, generation, NULL);
+	publish_frame(input, generation, NULL, 0, 0);
 
 close:
 	sws_free_context(&scaler);
 	v4l2_destroy_decoder(&decoder);
 	v4l2_destroy_mmap(&buffers);
 	v4l2_close(dev);
-	return restart_now;
+	return exit_reason;
 }
 
 static void *capture_thread(void *opaque)
@@ -444,7 +729,7 @@ static void *capture_thread(void *opaque)
 	os_set_thread_name("v4l2: gpu capture");
 	bool waiting_for_device = false;
 	char *selected_device = NULL;
-	char *device_link = NULL;
+	unsigned int no_frame_restarts = 0;
 
 	for (;;) {
 		pthread_mutex_lock(&input->lock);
@@ -462,28 +747,37 @@ static void *capture_thread(void *opaque)
 		if (stopping)
 			break;
 		if (!enabled) {
+			no_frame_restarts = 0;
 			wait_capture(input, -1, -1);
 			continue;
 		}
 
 		if (!selected_device || strcmp(selected_device, settings.device) != 0) {
 			bfree(selected_device);
-			bfree(device_link);
 			selected_device = bstrdup(settings.device);
-			device_link = NULL;
 			waiting_for_device = false;
-		} else if (device_link) {
-			bfree(settings.device);
-			settings.device = bstrdup(device_link);
+			no_frame_restarts = 0;
 		}
-		const bool restart_now =
-			capture_stream(input, &settings, generation, force_software, &waiting_for_device, &device_link);
+
+		bool got_good_frame = false;
+		const enum stream_exit exit_reason = capture_stream(input, &settings, generation, force_software,
+								    &waiting_for_device, &got_good_frame);
 		bfree(settings.device);
 		bfree(settings.render_node);
-		if (!restart_now && stream_current(input, generation))
+
+		if (got_good_frame)
+			no_frame_restarts = 0;
+
+		if (!stream_current(input, generation))
+			continue;
+
+		if (exit_reason == STREAM_EXIT_RESTART_BACKOFF) {
+			const int delay = restart_backoff_ms(no_frame_restarts++);
+			wait_capture(input, -1, delay);
+		} else if (exit_reason == STREAM_EXIT_RETRY) {
 			wait_capture(input, -1, 1000);
+		}
 	}
-	bfree(device_link);
 	bfree(selected_device);
 	return NULL;
 }
@@ -519,6 +813,9 @@ static void update(void *opaque, obs_data_t *settings)
 		.keep_active = obs_data_get_bool(settings, "keep_active"),
 	};
 
+	AVFrame *stale[V4L2_GPU_QUEUE_CAP];
+	size_t stale_count = 0;
+
 	pthread_mutex_lock(&input->lock);
 	const struct capture_settings old = input->settings;
 	const bool changed = !old.device || strcmp(old.device, next.device) ||
@@ -527,21 +824,19 @@ static void update(void *opaque, obs_data_t *settings)
 			     old.resolution != next.resolution || old.framerate != next.framerate ||
 			     old.color_range != next.color_range || old.timeout_frames != next.timeout_frames ||
 			     old.auto_reset != next.auto_reset || old.keep_active != next.keep_active;
-	AVFrame *stale = NULL;
 	if (changed) {
 		input->settings = next;
 		input->force_software = !v4l2_gpu_render_can_import(input->render);
 		input->generation++;
 		input->reset_pool = true;
-		stale = input->newest;
-		input->newest = NULL;
+		stale_count = v4l2_queue_drain(input->queue, &input->queue_count, stale);
 	}
 	pthread_mutex_unlock(&input->lock);
 
 	if (changed) {
 		bfree(old.device);
 		bfree(old.render_node);
-		av_frame_free(&stale);
+		free_frame_batch(stale, stale_count);
 		wake_capture(input);
 	} else {
 		bfree(next.device);
@@ -604,7 +899,11 @@ static void destroy(void *opaque)
 	obs_enter_graphics();
 	v4l2_gpu_render_destroy(input->render);
 	obs_leave_graphics();
-	av_frame_free(&input->newest);
+
+	AVFrame *stale[V4L2_GPU_QUEUE_CAP];
+	const size_t stale_count = v4l2_queue_drain(input->queue, &input->queue_count, stale);
+	free_frame_batch(stale, stale_count);
+
 	bfree(input->settings.device);
 	bfree(input->settings.render_node);
 	bfree(input->default_node);
@@ -613,11 +912,38 @@ static void destroy(void *opaque)
 	bfree(input);
 }
 
+static void trigger_software_fallback(struct v4l2_gpu_input *input, uint64_t generation, const char *reason)
+{
+	if (reason)
+		blog(LOG_WARNING, "%s", reason);
+
+	AVFrame *stale[V4L2_GPU_QUEUE_CAP];
+	size_t stale_count = 0;
+
+	pthread_mutex_lock(&input->lock);
+	input->force_software = true;
+	if (input->generation == generation) {
+		input->generation++;
+		input->reset_pool = true;
+		stale_count = v4l2_queue_drain(input->queue, &input->queue_count, stale);
+	}
+	pthread_mutex_unlock(&input->lock);
+
+	v4l2_pacer_reset(&input->pacer);
+	free_frame_batch(stale, stale_count);
+	wake_capture(input);
+}
+
 static void tick(void *opaque, float seconds)
 {
-	UNUSED_PARAMETER(seconds);
 	struct v4l2_gpu_input *input = opaque;
 	const bool showing = obs_source_showing(input->source);
+	const int64_t now_ns = (int64_t)os_gettime_ns();
+	const int64_t nominal_period_ns = seconds > 0.0f ? llround((double)seconds * 1e9) : 33333333LL;
+
+	AVFrame *frame = NULL;
+	AVFrame *dropped[V4L2_GPU_QUEUE_CAP];
+	size_t dropped_count = 0;
 
 	pthread_mutex_lock(&input->lock);
 	const bool was_enabled = capture_enabled(input);
@@ -628,23 +954,25 @@ static void tick(void *opaque, float seconds)
 		input->generation++;
 		input->reset_pool = true;
 	}
-	AVFrame *frame = NULL;
-	if (showing || !capture_enabled(input)) {
-		frame = input->newest;
-		input->newest = NULL;
+	if (input->reset_pool) {
+		input->clear_pool = true;
+		input->reset_pool = false;
+		v4l2_pacer_reset(&input->pacer);
 	}
-	input->clear_pool |= input->reset_pool;
-	input->reset_pool = false;
+	if (!showing || !capture_enabled(input)) {
+		dropped_count = v4l2_queue_drain(input->queue, &input->queue_count, dropped);
+		v4l2_pacer_reset(&input->pacer);
+	} else {
+		frame = v4l2_pacer_select(&input->pacer, input->queue, &input->queue_count, now_ns, nominal_period_ns,
+					  dropped, &dropped_count);
+	}
 	const uint64_t generation = input->generation;
 	pthread_mutex_unlock(&input->lock);
 
+	free_frame_batch(dropped, dropped_count);
 	if (enabled_changed)
 		wake_capture(input);
-	if (!showing)
-		av_frame_free(&frame);
 
-	/* Keep the last picture if capture and render clocks are between
-	 * frames. An overrun replaces the waiting frame, never the one in use. */
 	input->clear_render |= input->clear_pool || (was_showing && !showing);
 	if (!frame && !input->clear_render && !v4l2_gpu_render_pending(input->render))
 		return;
@@ -652,13 +980,15 @@ static void tick(void *opaque, float seconds)
 	const int width = frame ? frame->width : 0;
 	const int height = frame ? frame->height : 0;
 	enum v4l2_present_result result = V4L2_RENDER_BUSY;
+	bool sync_ok = true;
+
 	obs_enter_graphics();
-	v4l2_gpu_render_collect(input->render);
+	sync_ok = v4l2_gpu_render_collect(input->render);
 	if (input->clear_render && v4l2_gpu_render_clear(input->render, input->clear_pool)) {
 		input->clear_render = false;
 		input->clear_pool = false;
 	}
-	if (frame && !input->clear_render)
+	if (frame && !input->clear_render && sync_ok)
 		result = v4l2_gpu_render_present(input->render, &frame);
 	if (result == V4L2_PRESENTED) {
 		os_atomic_set_long(&input->width, width);
@@ -667,19 +997,14 @@ static void tick(void *opaque, float seconds)
 	obs_leave_graphics();
 	av_frame_free(&frame);
 
-	if (result == V4L2_IMPORT_FAILED) {
-		blog(LOG_WARNING, "VAAPI surface import failed, restarting capture with software decoding");
-		pthread_mutex_lock(&input->lock);
-		input->force_software = true;
-		if (input->generation == generation) {
-			input->generation++;
-			input->reset_pool = true;
-		}
-		AVFrame *stale = input->newest;
-		input->newest = NULL;
-		pthread_mutex_unlock(&input->lock);
-		av_frame_free(&stale);
-		wake_capture(input);
+	if (!sync_ok || result == V4L2_SYNC_FAILED) {
+		trigger_software_fallback(input, generation, NULL);
+	} else if (result == V4L2_IMPORT_FAILED) {
+		trigger_software_fallback(input, generation,
+					  "VAAPI surface import failed, restarting capture with software decoding");
+	} else if (result == V4L2_UNSUPPORTED_COLOR) {
+		trigger_software_fallback(input, generation,
+					  "Unsupported VAAPI colorimetry, restarting capture with software decoding");
 	}
 }
 

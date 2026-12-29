@@ -336,7 +336,7 @@ static void v4l2_props_set_enabled(obs_properties_t *props, obs_property_t *igno
 /*
  * List available devices
  */
-static void v4l2_device_list(obs_property_t *prop, obs_data_t *settings)
+static void v4l2_device_list(obs_property_t *prop, obs_data_t *settings, bool stable_id)
 {
 	DIR *dirp;
 	struct dirent *dp;
@@ -408,13 +408,15 @@ static void v4l2_device_list(obs_property_t *prop, obs_data_t *settings)
 			blog(LOG_DEBUG, "linux-v4l2: A format truncation may have occurred."
 					" This can be ignored since it is quite improbable.");
 
-		obs_property_list_add_string(prop, unique_device_name, device.array);
-		blog(LOG_INFO, "Found device '%s' at %s", video_cap.card, device.array);
+		char *device_id = stable_id ? v4l2_stable_device_path(fd, device.array) : bstrdup(device.array);
+		obs_property_list_add_string(prop, unique_device_name, device_id);
+		blog(LOG_INFO, "Found device '%s' at %s", video_cap.card, device_id);
 
 		/* check if this is the currently used device */
-		if (cur_device_name && !strcmp(cur_device_name, device.array))
+		if (cur_device_name && !strcmp(cur_device_name, device_id))
 			cur_device_found = true;
 
+		bfree(device_id);
 		v4l2_close(fd);
 	}
 
@@ -831,7 +833,7 @@ obs_properties_t *v4l2_input_properties(obs_source_t *source, bool encoded_only)
 	obs_data_t *settings = source ? obs_source_get_settings(source) : obs_data_create();
 	if (!source)
 		v4l2_defaults(settings);
-	v4l2_device_list(device_list, settings);
+	v4l2_device_list(device_list, settings, encoded_only);
 	obs_data_release(settings);
 
 	obs_property_set_modified_callback(device_list, device_selected);
