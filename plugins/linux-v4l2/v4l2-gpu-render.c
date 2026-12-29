@@ -226,6 +226,7 @@ static void recover_fence_failure(struct v4l2_gpu_render *render)
 	render->ready = false;
 	render->fence_failed = true;
 	render->can_import = false;
+	clear_pool(render);
 }
 
 struct v4l2_gpu_render *v4l2_gpu_render_create(void)
@@ -315,7 +316,7 @@ bool v4l2_gpu_render_collect(struct v4l2_gpu_render *render)
 			return false;
 		}
 	}
-	return !render->fence_failed;
+	return true;
 }
 
 static bool retire_current(struct v4l2_gpu_render *render)
@@ -324,11 +325,6 @@ static bool retire_current(struct v4l2_gpu_render *render)
 		av_frame_free(&render->current);
 		return true;
 	}
-	if (render->fence_failed) {
-		recover_fence_failure(render);
-		return true;
-	}
-
 	for (size_t i = 0; i < OBS_COUNTOF(render->retired); i++) {
 		struct retired_surface *surface = &render->retired[i];
 		if (surface->frame)
@@ -353,7 +349,7 @@ static bool retire_current(struct v4l2_gpu_render *render)
 bool v4l2_gpu_render_clear(struct v4l2_gpu_render *render, bool reset_pool)
 {
 	render->ready = false;
-	if (!retire_current(render) && !render->fence_failed)
+	if (!retire_current(render))
 		return false;
 
 	if (reset_pool)
@@ -403,7 +399,7 @@ enum v4l2_present_result v4l2_gpu_render_present(struct v4l2_gpu_render *render,
 
 		gs_texture_set_image(render->software, next->data[0], next->linesize[0], false);
 	} else {
-		if (render->fence_failed)
+		if (!render->can_import)
 			return V4L2_SYNC_FAILED;
 		if (!v4l2_gpu_render_supports_color(next))
 			return V4L2_UNSUPPORTED_COLOR;
