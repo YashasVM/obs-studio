@@ -3331,7 +3331,8 @@ void OBSBasicSettings::SaveAdvancedSettings()
 	}
 
 	if (WidgetChanged(ui->lowResourceMode)) {
-		bool prevEnabled = config_get_bool(App()->GetUserConfig(), "General", "LowResourceMode");
+		bool prevEnabled = App()->IsLowResourceMode() ||
+				   config_get_bool(App()->GetUserConfig(), "General", "LowResourceMode");
 		bool enabled = ui->lowResourceMode->isChecked();
 		config_set_bool(App()->GetUserConfig(), "General", "LowResourceMode", enabled);
 		App()->SetLowResourceMode(enabled);
@@ -3470,6 +3471,107 @@ void ComputeLowResourceOutputResolution(uint32_t baseCX, uint32_t baseCY, bool h
 	outCX = std::max<uint32_t>(2u, uint32_t(std::lround(double(baseCX) * scale)) & ~1u);
 	outCY = std::max<uint32_t>(2u, uint32_t(std::lround(double(baseCY) * scale)) & ~1u);
 }
+
+bool EncoderUsesRateControl(const char *encoderId)
+{
+	if (!encoderId) {
+		return false;
+	}
+	return strcmp(encoderId, "obs_x264") == 0 || strcmp(encoderId, "ffmpeg_vaapi_tex") == 0 ||
+	       strcmp(encoderId, "ffmpeg_vaapi") == 0 || strcmp(encoderId, "obs_nvenc_h264_tex") == 0 ||
+	       strcmp(encoderId, "ffmpeg_nvenc") == 0 || strcmp(encoderId, "h264_texture_amf") == 0 ||
+	       strcmp(encoderId, "obs_qsv11_v2") == 0 || strcmp(encoderId, "obs_qsv11") == 0 ||
+	       strcmp(encoderId, "com.apple.videotoolbox.videoencoder.ave.avc") == 0;
+}
+
+obs_data_t *BuildLowResourceEncoderSettings(const char *newEncoderId, obs_data_t *oldSettings,
+					    uint64_t fallbackBitrate, const char *overridePreset)
+{
+	obs_data_t *newSettings = obs_data_create();
+	OBSDataAutoRelease defaults = obs_encoder_defaults(newEncoderId);
+
+	const char *rateControl = defaults ? obs_data_get_default_string(defaults, "rate_control") : nullptr;
+	if ((!rateControl || !*rateControl) && EncoderUsesRateControl(newEncoderId)) {
+		rateControl = "CBR";
+	}
+	if (rateControl && *rateControl) {
+		obs_data_set_string(newSettings, "rate_control", rateControl);
+	}
+
+	const bool rateControlUsesBitrate = !rateControl ||
+					    (astrcmpi(rateControl, "CQP") != 0 && astrcmpi(rateControl, "CRF") != 0);
+	const bool encoderUsesBitrate = !defaults || obs_data_has_default_value(defaults, "bitrate");
+	if (rateControlUsesBitrate && encoderUsesBitrate) {
+		long long bitrate = 0;
+		if (oldSettings && obs_data_has_user_value(oldSettings, "bitrate")) {
+			bitrate = obs_data_get_int(oldSettings, "bitrate");
+		} else if (fallbackBitrate > 0) {
+			bitrate = (long long)fallbackBitrate;
+		}
+		if (bitrate >= 50 && bitrate <= 10000000) {
+			obs_data_set_int(newSettings, "bitrate", bitrate);
+		}
+	}
+
+	const bool encoderUsesKeyint = !defaults || obs_data_has_default_value(defaults, "keyint_sec");
+	if (encoderUsesKeyint && oldSettings && obs_data_has_user_value(oldSettings, "keyint_sec")) {
+		const long long keyint = obs_data_get_int(oldSettings, "keyint_sec");
+		if (keyint >= 0 && keyint <= 20) {
+			obs_data_set_int(newSettings, "keyint_sec", keyint);
+		}
+	}
+
+	if (overridePreset && *overridePreset) {
+		obs_data_set_string(newSettings, "preset", overridePreset);
+	}
+
+	return newSettings;
+}
+
+void ApplySimpleLowResourceEncoder(config_t *cfg, const char *targetSimpleEncoder, const char *overridePreset)
+{
+	const char *prevEncoder = config_get_string(cfg, "SimpleOutput", "StreamEncoder");
+	const bool encoderChanged = !prevEncoder || strcmp(prevEncoder, targetSimpleEncoder) != 0;
+
+	if (!encoderChanged) {
+		if (overridePreset && *overridePreset) {
+			config_set_string(cfg, "SimpleOutput", "Preset", overridePreset);
+		}
+		return;
+	}
+
+	config_set_string(cfg, "SimpleOutput", "StreamEncoder", targetSimpleEncoder);
+
+	const uint64_t bitrate = config_get_uint(cfg, "SimpleOutput", "VBitrate");
+	if (bitrate < 50) {
+		config_set_uint(cfg, "SimpleOutput", "VBitrate", 6000);
+	}
+
+	config_set_bool(cfg, "SimpleOutput", "UseAdvanced", false);
+
+	const char *presetKey = nullptr;
+	const char *defaultPreset = nullptr;
+	if (strcmp(targetSimpleEncoder, SIMPLE_ENCODER_QSV) == 0) {
+		presetKey = "QSVPreset";
+		defaultPreset = "balanced";
+	} else if (strcmp(targetSimpleEncoder, SIMPLE_ENCODER_NVENC) == 0) {
+		presetKey = "NVENCPreset2";
+		defaultPreset = "p5";
+	} else if (strcmp(targetSimpleEncoder, SIMPLE_ENCODER_AMD) == 0) {
+		presetKey = "AMDPreset";
+		defaultPreset = "balanced";
+	} else if (strcmp(targetSimpleEncoder, SIMPLE_ENCODER_X264) == 0) {
+		presetKey = "Preset";
+		defaultPreset = (overridePreset && *overridePreset) ? overridePreset : "superfast";
+	}
+
+	if (presetKey && defaultPreset) {
+		const char *curPreset = config_get_string(cfg, "SimpleOutput", presetKey);
+		if ((overridePreset && *overridePreset) || !curPreset || !*curPreset) {
+			config_set_string(cfg, "SimpleOutput", presetKey, defaultPreset);
+		}
+	}
+}
 } // namespace
 
 void OBSBasicSettings::OfferLowResourceDefaults()
@@ -3516,31 +3618,58 @@ void OBSBasicSettings::OfferLowResourceDefaults()
 	config_set_uint(main->Config(), "Video", "OutputCX", outCX);
 	config_set_uint(main->Config(), "Video", "OutputCY", outCY);
 
-	if (encoder.isHardware) {
-		if (!isAdvancedMode && encoder.simpleEncoderId) {
-			config_set_string(main->Config(), "SimpleOutput", "StreamEncoder", encoder.simpleEncoderId);
-		} else {
-			config_set_string(main->Config(), "Output", "Mode", "Advanced");
-			config_set_string(main->Config(), "AdvOut", "Encoder", encoder.encoderId);
-		}
-	} else {
-		if (isAdvancedMode) {
-			config_set_string(main->Config(), "AdvOut", "Encoder", "obs_x264");
+	const auto applyAdvancedEncoder = [&](const char *targetEncoderId, const char *overridePreset) {
+		const char *prevAdvEncoder = config_get_string(main->Config(), "AdvOut", "Encoder");
+		const bool switchingFromSimple = !isAdvancedMode;
+		const bool encoderChanged = switchingFromSimple || !prevAdvEncoder ||
+					    strcmp(prevAdvEncoder, targetEncoderId) != 0;
 
-			const OBSProfile &currentProfile = main->GetCurrentProfile();
-			const std::filesystem::path encPath = currentProfile.path / "streamEncoder.json";
+		config_set_string(main->Config(), "Output", "Mode", "Advanced");
+		config_set_string(main->Config(), "AdvOut", "Encoder", targetEncoderId);
+
+		const OBSProfile &currentProfile = main->GetCurrentProfile();
+		const std::filesystem::path encPath = currentProfile.path / "streamEncoder.json";
+
+		if (!encoderChanged) {
+			if (!overridePreset || !*overridePreset) {
+				return;
+			}
 			OBSDataAutoRelease encSettings =
 				obs_data_create_from_json_file_safe(encPath.u8string().c_str(), "bak");
 			if (!encSettings) {
 				encSettings = obs_data_create();
 			}
-			obs_data_set_string(encSettings, "preset", "superfast");
+			obs_data_set_string(encSettings, "preset", overridePreset);
 			if (!obs_data_save_json_safe(encSettings, encPath.u8string().c_str(), "tmp", "bak")) {
-				blog(LOG_WARNING, "Failed to save x264 superfast preset to streamEncoder.json");
+				blog(LOG_WARNING, "Failed to save %s preset to streamEncoder.json", overridePreset);
 			}
+			return;
+		}
+
+		OBSDataAutoRelease oldSettings =
+			switchingFromSimple ? nullptr
+					    : obs_data_create_from_json_file_safe(encPath.u8string().c_str(), "bak");
+		const uint64_t fallbackBitrate =
+			switchingFromSimple ? config_get_uint(main->Config(), "SimpleOutput", "VBitrate") : 0;
+
+		OBSDataAutoRelease newSettings =
+			BuildLowResourceEncoderSettings(targetEncoderId, oldSettings, fallbackBitrate, overridePreset);
+		if (!obs_data_save_json_safe(newSettings, encPath.u8string().c_str(), "tmp", "bak")) {
+			blog(LOG_WARNING, "Failed to save %s defaults to streamEncoder.json", targetEncoderId);
+		}
+	};
+
+	if (encoder.isHardware) {
+		if (!isAdvancedMode && encoder.simpleEncoderId) {
+			ApplySimpleLowResourceEncoder(main->Config(), encoder.simpleEncoderId, nullptr);
 		} else {
-			config_set_string(main->Config(), "SimpleOutput", "StreamEncoder", SIMPLE_ENCODER_X264);
-			config_set_string(main->Config(), "SimpleOutput", "Preset", "superfast");
+			applyAdvancedEncoder(encoder.encoderId, nullptr);
+		}
+	} else {
+		if (isAdvancedMode) {
+			applyAdvancedEncoder("obs_x264", "superfast");
+		} else {
+			ApplySimpleLowResourceEncoder(main->Config(), SIMPLE_ENCODER_X264, "superfast");
 		}
 	}
 
