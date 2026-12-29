@@ -342,50 +342,6 @@ static inline gs_texture_t *render_output_texture(struct obs_core_video_mix *mix
 	return target;
 }
 
-/* Owned by obs_graphics_thread; caches format_conversion.effect parameter and
- * technique handles across frames for the lifetime of conversion_effect. */
-struct conv_effect_cache {
-	gs_effect_t *effect;
-	gs_eparam_t *color_vec0;
-	gs_eparam_t *color_vec1;
-	gs_eparam_t *color_vec2;
-	gs_eparam_t *image;
-	gs_eparam_t *width_i;
-	gs_eparam_t *height_i;
-	gs_eparam_t *sdr_white_nits_over_maximum;
-	gs_eparam_t *hdr_lw;
-	const char *tech_names[NUM_CHANNELS];
-	gs_technique_t *techs[NUM_CHANNELS];
-};
-
-static THREAD_LOCAL struct conv_effect_cache conv_cache = {0};
-
-static inline void update_conv_cache(gs_effect_t *effect)
-{
-	if (conv_cache.effect == effect)
-		return;
-
-	memset(&conv_cache, 0, sizeof(conv_cache));
-	conv_cache.effect = effect;
-	conv_cache.color_vec0 = gs_effect_get_param_by_name(effect, "color_vec0");
-	conv_cache.color_vec1 = gs_effect_get_param_by_name(effect, "color_vec1");
-	conv_cache.color_vec2 = gs_effect_get_param_by_name(effect, "color_vec2");
-	conv_cache.image = gs_effect_get_param_by_name(effect, "image");
-	conv_cache.width_i = gs_effect_get_param_by_name(effect, "width_i");
-	conv_cache.height_i = gs_effect_get_param_by_name(effect, "height_i");
-	conv_cache.sdr_white_nits_over_maximum = gs_effect_get_param_by_name(effect, "sdr_white_nits_over_maximum");
-	conv_cache.hdr_lw = gs_effect_get_param_by_name(effect, "hdr_lw");
-}
-
-static inline gs_technique_t *get_cached_conv_tech(gs_effect_t *effect, size_t channel, const char *tech_name)
-{
-	if (conv_cache.tech_names[channel] != tech_name) {
-		conv_cache.tech_names[channel] = tech_name;
-		conv_cache.techs[channel] = tech_name ? gs_effect_get_technique(effect, tech_name) : NULL;
-	}
-	return conv_cache.techs[channel];
-}
-
 static void render_convert_plane(gs_technique_t *tech, gs_texture_t *target)
 {
 	const uint32_t width = gs_texture_get_width(target);
@@ -412,8 +368,7 @@ static void render_convert_texture(struct obs_core_video_mix *video, gs_texture_
 {
 	profile_start(render_convert_texture_name);
 
-	gs_effect_t *effect = obs->video.conversion_effect;
-	update_conv_cache(effect);
+	const struct obs_conversion_effect *params = &obs->video.conversion;
 
 	struct vec4 vec0, vec1, vec2;
 	vec4_set(&vec0, video->color_matrix[4], video->color_matrix[5], video->color_matrix[6], video->color_matrix[7]);
@@ -428,39 +383,37 @@ static void render_convert_texture(struct obs_core_video_mix *video, gs_texture_
 				    video->ovi.colorspace == VIDEO_CS_2100_HLG;
 		const float hdr_nominal_peak_level = is_hdr ? obs->video.hdr_nominal_peak_level : 0.f;
 		const float multiplier = is_hdr ? obs_get_video_sdr_white_level() / 10000.f : 0.f;
-		gs_effect_set_texture(conv_cache.image, texture);
-		gs_effect_set_vec4(conv_cache.color_vec0, &vec0);
+		gs_effect_set_texture(params->image[0], texture);
+		gs_effect_set_vec4(params->color_vec0, &vec0);
 		if (is_hdr) {
-			gs_effect_set_float(conv_cache.sdr_white_nits_over_maximum, multiplier);
-			gs_effect_set_float(conv_cache.hdr_lw, hdr_nominal_peak_level);
+			gs_effect_set_float(params->sdr_white_nits_over_maximum, multiplier);
+			gs_effect_set_float(params->hdr_lw, hdr_nominal_peak_level);
 		}
-		render_convert_plane(get_cached_conv_tech(effect, 0, video->conversion_techs[0]), convert_textures[0]);
+		render_convert_plane(video->conversion_techs[0], convert_textures[0]);
 
 		if (convert_textures[1]) {
-			gs_effect_set_texture(conv_cache.image, texture);
-			gs_effect_set_vec4(conv_cache.color_vec1, &vec1);
+			gs_effect_set_texture(params->image[0], texture);
+			gs_effect_set_vec4(params->color_vec1, &vec1);
 			if (!convert_textures[2])
-				gs_effect_set_vec4(conv_cache.color_vec2, &vec2);
-			gs_effect_set_float(conv_cache.width_i, video->conversion_width_i);
-			gs_effect_set_float(conv_cache.height_i, video->conversion_height_i);
+				gs_effect_set_vec4(params->color_vec2, &vec2);
+			gs_effect_set_float(params->width_i, video->conversion_width_i);
+			gs_effect_set_float(params->height_i, video->conversion_height_i);
 			if (is_hdr) {
-				gs_effect_set_float(conv_cache.sdr_white_nits_over_maximum, multiplier);
-				gs_effect_set_float(conv_cache.hdr_lw, hdr_nominal_peak_level);
+				gs_effect_set_float(params->sdr_white_nits_over_maximum, multiplier);
+				gs_effect_set_float(params->hdr_lw, hdr_nominal_peak_level);
 			}
-			render_convert_plane(get_cached_conv_tech(effect, 1, video->conversion_techs[1]),
-					     convert_textures[1]);
+			render_convert_plane(video->conversion_techs[1], convert_textures[1]);
 
 			if (convert_textures[2]) {
-				gs_effect_set_texture(conv_cache.image, texture);
-				gs_effect_set_vec4(conv_cache.color_vec2, &vec2);
-				gs_effect_set_float(conv_cache.width_i, video->conversion_width_i);
-				gs_effect_set_float(conv_cache.height_i, video->conversion_height_i);
+				gs_effect_set_texture(params->image[0], texture);
+				gs_effect_set_vec4(params->color_vec2, &vec2);
+				gs_effect_set_float(params->width_i, video->conversion_width_i);
+				gs_effect_set_float(params->height_i, video->conversion_height_i);
 				if (is_hdr) {
-					gs_effect_set_float(conv_cache.sdr_white_nits_over_maximum, multiplier);
-					gs_effect_set_float(conv_cache.hdr_lw, hdr_nominal_peak_level);
+					gs_effect_set_float(params->sdr_white_nits_over_maximum, multiplier);
+					gs_effect_set_float(params->hdr_lw, hdr_nominal_peak_level);
 				}
-				render_convert_plane(get_cached_conv_tech(effect, 2, video->conversion_techs[2]),
-						     convert_textures[2]);
+				render_convert_plane(video->conversion_techs[2], convert_textures[2]);
 			}
 		}
 	}
@@ -1263,7 +1216,6 @@ void *obs_graphics_thread(void *param)
 	is_graphics_thread = true;
 	begin_frame_graphics = NULL;
 	need_begin_frame = true;
-	conv_cache.effect = NULL;
 
 	const uint64_t interval = obs->video.video_frame_interval_ns;
 
