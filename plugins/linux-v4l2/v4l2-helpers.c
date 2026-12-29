@@ -17,6 +17,10 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 #include <inttypes.h>
 
+#ifdef __linux__
+#include <glob.h>
+#include <sys/stat.h>
+#endif
 #include <sys/mman.h>
 
 #include <util/bmem.h>
@@ -24,6 +28,36 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include "v4l2-helpers.h"
 
 #define blog(level, msg, ...) blog(level, "v4l2-helpers: " msg, ##__VA_ARGS__)
+
+char *v4l2_stable_device_path(int_fast32_t dev, const char *fallback)
+{
+#ifdef __linux__
+	static const char *const patterns[] = {"/dev/v4l/by-id/*", "/dev/v4l/by-path/*"};
+	struct stat device;
+	if (dev >= 0 && fstat(dev, &device) == 0) {
+		for (size_t p = 0; p < OBS_COUNTOF(patterns); p++) {
+			glob_t links = {0};
+			char *match = NULL;
+			if (glob(patterns[p], 0, NULL, &links) == 0) {
+				for (size_t i = 0; i < links.gl_pathc; i++) {
+					struct stat candidate;
+					if (stat(links.gl_pathv[i], &candidate) == 0 &&
+					    candidate.st_rdev == device.st_rdev) {
+						match = bstrdup(links.gl_pathv[i]);
+						break;
+					}
+				}
+			}
+			globfree(&links);
+			if (match)
+				return match;
+		}
+	}
+#else
+	UNUSED_PARAMETER(dev);
+#endif
+	return fallback ? bstrdup(fallback) : NULL;
+}
 
 int_fast32_t v4l2_start_capture(int_fast32_t dev, struct v4l2_buffer_data *buf)
 {
@@ -257,14 +291,17 @@ int_fast32_t v4l2_set_framerate(int_fast32_t dev, int64_t *framerate)
 
 int_fast32_t v4l2_set_standard(int_fast32_t dev, int *standard)
 {
-	if (!dev || !standard)
+	if (dev < 0 || !standard)
 		return -1;
 
+	v4l2_std_id std_id = 0;
 	if (*standard == -1) {
-		if (v4l2_ioctl(dev, VIDIOC_G_STD, standard) < 0)
+		if (v4l2_ioctl(dev, VIDIOC_G_STD, &std_id) < 0)
 			return -1;
+		*standard = (int)std_id;
 	} else {
-		if (v4l2_ioctl(dev, VIDIOC_S_STD, standard) < 0)
+		std_id = (uint32_t)*standard;
+		if (v4l2_ioctl(dev, VIDIOC_S_STD, &std_id) < 0)
 			return -1;
 	}
 

@@ -92,10 +92,9 @@ int v4l2_decode_frame(struct obs_source_frame *out, uint8_t *data, size_t length
 		return -1;
 	}
 	r = avcodec_receive_frame(decoder->context, decoder->frame);
-	if (r == AVERROR(EAGAIN)) {
-		blog(LOG_DEBUG, "failed to receive frame in this state, try to send new frame to codec");
-		return 0;
-	} else if (r < 0) {
+	if (r == AVERROR(EAGAIN))
+		return 1;
+	if (r < 0) {
 		blog(LOG_ERROR, "failed to receive frame from codec");
 		return -1;
 	}
