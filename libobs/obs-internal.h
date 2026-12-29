@@ -373,7 +373,7 @@ struct obs_core_video_mix {
 	struct obs_video_info ovi;
 
 	bool gpu_conversion;
-	const char *conversion_techs[NUM_CHANNELS];
+	gs_technique_t *conversion_techs[NUM_CHANNELS];
 	bool conversion_needed;
 	float conversion_width_i;
 	float conversion_height_i;
@@ -389,6 +389,33 @@ struct obs_core_video_mix {
 extern struct obs_core_video_mix *obs_create_video_mix(struct obs_video_info *ovi);
 extern void obs_free_video_mix(struct obs_core_video_mix *video);
 
+struct obs_conversion_effect {
+	gs_eparam_t *image[4];
+	gs_eparam_t *width;
+	gs_eparam_t *height;
+	gs_eparam_t *width_i;
+	gs_eparam_t *height_i;
+	gs_eparam_t *width_d2;
+	gs_eparam_t *height_d2;
+	gs_eparam_t *width_x2_i;
+	gs_eparam_t *height_x2_i;
+	gs_eparam_t *maximum_over_sdr_white_nits;
+	gs_eparam_t *sdr_white_nits_over_maximum;
+	gs_eparam_t *hlg_exponent;
+	gs_eparam_t *hdr_lw;
+	gs_eparam_t *hdr_lmax;
+	gs_eparam_t *color_vec0;
+	gs_eparam_t *color_vec1;
+	gs_eparam_t *color_vec2;
+	gs_eparam_t *color_range_min;
+	gs_eparam_t *color_range_max;
+	struct {
+		const char *name;
+		gs_technique_t *tech;
+	} techs[4];
+	size_t next_tech_slot;
+};
+
 struct obs_core_video {
 	graphics_t *graphics;
 	gs_effect_t *default_effect;
@@ -397,6 +424,8 @@ struct obs_core_video {
 	gs_effect_t *solid_effect;
 	gs_effect_t *repeat_effect;
 	gs_effect_t *conversion_effect;
+	/* Resolved with conversion_effect. Async technique entries use graphics->mutex. */
+	struct obs_conversion_effect conversion;
 	gs_effect_t *bicubic_effect;
 	gs_effect_t *lanczos_effect;
 	gs_effect_t *area_effect;

@@ -61,8 +61,8 @@ enum codec_type {
 	CODEC_AV1,
 };
 
-struct vaapi_surface {
-	AVFrame *frame;
+struct vaapi_cached_surface {
+	VASurfaceID id;
 	gs_texture_t *textures[4];
 	uint32_t num_textures;
 };
@@ -83,6 +83,10 @@ struct vaapi_encoder {
 	AVFrame *vframe;
 
 	DARRAY(uint8_t) buffer;
+	/* Owned by this encoder; mutated during init test, encode_texture2
+	 * (gpu_encode_thread), and destroy (after encoding stops). GL textures
+	 * are created and destroyed only under obs_enter_graphics(). */
+	DARRAY(struct vaapi_cached_surface) surface_cache;
 
 	uint8_t *header;
 	size_t header_size;
@@ -229,10 +233,15 @@ static const rc_mode_t *get_rc_mode(const char *name)
 
 	const rc_mode_t *rc_mode = RC_MODES;
 
-	while (!!rc_mode->name && astrcmpi(rc_mode->name, name) != 0)
+	while (rc_mode->name && astrcmpi(rc_mode->name, name) != 0)
 		rc_mode++;
 
-	return rc_mode ? rc_mode : RC_MODES;
+	if (rc_mode->name)
+		return rc_mode;
+
+	blog(LOG_WARNING, "[FFmpeg VAAPI encoder] Unknown rate control mode '%s', using CBR.",
+	     name ? name : "");
+	return RC_MODES;
 }
 
 static bool vaapi_update(void *data, obs_data_t *settings)
@@ -289,7 +298,6 @@ static bool vaapi_update(void *data, obs_data_t *settings)
 	enc->context->level = level;
 	enc->context->bit_rate = bitrate * 1000;
 	enc->context->rc_max_rate = maxrate * 1000;
-	enc->context->rc_initial_buffer_occupancy = (maxrate ? maxrate : bitrate) * 1000;
 
 	enc->context->width = obs_encoder_get_width(enc->encoder);
 	enc->context->height = obs_encoder_get_height(enc->encoder);
@@ -363,7 +371,7 @@ static bool vaapi_update(void *data, obs_data_t *settings)
 	     "\theight:       %d\n"
 	     "\tb-frames:     %d\n"
 	     "\tffmpeg opts:  %s\n",
-	     device, rate_control, profile, level, qp, bitrate, maxrate, enc->context->gop_size, enc->context->width,
+	     device, rc_mode->name, profile, level, qp, bitrate, maxrate, enc->context->gop_size, enc->context->width,
 	     enc->context->height, enc->context->max_b_frames, ffmpeg_opts);
 
 	return vaapi_init_codec(enc, device);
@@ -386,83 +394,124 @@ static inline enum gs_color_format drm_to_gs_color_format(int format)
 	}
 }
 
-static void vaapi_destroy_surface(struct vaapi_surface *out)
+static struct vaapi_cached_surface *vaapi_find_cached_surface(struct vaapi_encoder *enc, VASurfaceID id)
 {
-	for (uint32_t i = 0; i < out->num_textures; ++i) {
-		if (out->textures[i]) {
-			gs_texture_destroy(out->textures[i]);
-			out->textures[i] = NULL;
-		}
+	for (size_t i = 0; i < enc->surface_cache.num; i++) {
+		if (enc->surface_cache.array[i].id == id)
+			return &enc->surface_cache.array[i];
 	}
-
-	av_frame_free(&out->frame);
+	return NULL;
 }
 
-static bool vaapi_create_surface(struct vaapi_encoder *enc, struct vaapi_surface *out)
+static void vaapi_destroy_cached_surface(struct vaapi_cached_surface *surf)
 {
-	int ret;
-	VAStatus vas;
-	VADRMPRIMESurfaceDescriptor desc;
-	const AVPixFmtDescriptor *fmt_desc;
-	bool ok = true;
-
-	memset(out, 0, sizeof(*out));
-
-	fmt_desc = av_pix_fmt_desc_get(enc->context->pix_fmt);
-	if (!fmt_desc) {
-		warn("Failed to get pix fmt descriptor");
-		return false;
+	for (uint32_t i = 0; i < surf->num_textures; ++i) {
+		if (surf->textures[i]) {
+			gs_texture_destroy(surf->textures[i]);
+			surf->textures[i] = NULL;
+		}
 	}
+	surf->num_textures = 0;
+}
 
-	out->frame = av_frame_alloc();
-	if (!out->frame) {
-		warn("Failed to allocate hw frame");
-		return false;
+static void vaapi_clear_surface_cache(struct vaapi_encoder *enc)
+{
+	if (!enc->surface_cache.num)
+		return;
+
+	obs_enter_graphics();
+	if (gs_get_context()) {
+		for (size_t i = 0; i < enc->surface_cache.num; i++)
+			vaapi_destroy_cached_surface(&enc->surface_cache.array[i]);
 	}
+	obs_leave_graphics();
 
-	ret = av_hwframe_get_buffer(enc->vaframes_ref, out->frame, 0);
-	if (ret < 0) {
-		warn("Failed to get hw frame buffer: %s", av_err2str(ret));
-		goto fail;
-	}
+	da_free(enc->surface_cache);
+}
 
-	vas = vaExportSurfaceHandle(enc->va_dpy, (uintptr_t)out->frame->data[3], VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
-				    VA_EXPORT_SURFACE_WRITE_ONLY | VA_EXPORT_SURFACE_SEPARATE_LAYERS, &desc);
+static bool vaapi_export_surface(struct vaapi_encoder *enc, VASurfaceID surface_id,
+				 VADRMPRIMESurfaceDescriptor *desc)
+{
+	VAStatus vas = vaExportSurfaceHandle(enc->va_dpy, surface_id, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+					     VA_EXPORT_SURFACE_WRITE_ONLY | VA_EXPORT_SURFACE_SEPARATE_LAYERS, desc);
 	if (vas != VA_STATUS_SUCCESS) {
 		warn("Failed to export VA surface handle: %s", vaErrorStr(vas));
-		goto fail;
+		return false;
 	}
 
-	for (uint32_t i = 0; i < desc.num_layers; ++i) {
-		unsigned int width = desc.width;
-		unsigned int height = desc.height;
+	if (desc->num_layers == 0 || desc->num_layers > 4) {
+		warn("Unexpected VA surface layer count: %u", desc->num_layers);
+		for (uint32_t i = 0; i < desc->num_objects; ++i)
+			close(desc->objects[i].fd);
+		return false;
+	}
+
+	return true;
+}
+
+static void vaapi_close_exported_surface(const VADRMPRIMESurfaceDescriptor *desc)
+{
+	for (uint32_t i = 0; i < desc->num_objects; ++i)
+		close(desc->objects[i].fd);
+}
+
+/* Must be called inside obs_enter_graphics(). */
+static struct vaapi_cached_surface *vaapi_import_exported_surface(struct vaapi_encoder *enc, VASurfaceID surface_id,
+								  const VADRMPRIMESurfaceDescriptor *desc,
+								  const AVPixFmtDescriptor *fmt_desc)
+{
+	struct vaapi_cached_surface entry = {0};
+	entry.id = surface_id;
+
+	bool ok = true;
+	for (uint32_t i = 0; i < desc->num_layers; ++i) {
+		unsigned int width = desc->width;
+		unsigned int height = desc->height;
 		if (i) {
 			width /= 1 << fmt_desc->log2_chroma_w;
 			height /= 1 << fmt_desc->log2_chroma_h;
 		}
 
-		out->textures[i] = gs_texture_create_from_dmabuf(
-			width, height, desc.layers[i].drm_format, drm_to_gs_color_format(desc.layers[i].drm_format), 1,
-			&desc.objects[desc.layers[i].object_index[0]].fd, &desc.layers[i].pitch[0],
-			&desc.layers[i].offset[0], &desc.objects[desc.layers[i].object_index[0]].drm_format_modifier);
+		entry.textures[i] = gs_texture_create_from_dmabuf(
+			width, height, desc->layers[i].drm_format, drm_to_gs_color_format(desc->layers[i].drm_format),
+			1, &desc->objects[desc->layers[i].object_index[0]].fd, &desc->layers[i].pitch[0],
+			&desc->layers[i].offset[0],
+			&desc->objects[desc->layers[i].object_index[0]].drm_format_modifier);
 
-		if (!out->textures[i]) {
+		if (!entry.textures[i]) {
 			warn("Failed to import VA surface texture");
 			ok = false;
 		}
 
-		out->num_textures++;
+		entry.num_textures++;
 	}
 
-	for (uint32_t i = 0; i < desc.num_objects; ++i)
-		close(desc.objects[i].fd);
+	if (!ok) {
+		vaapi_destroy_cached_surface(&entry);
+		return NULL;
+	}
 
-	if (ok)
-		return true;
+	struct vaapi_cached_surface *slot = da_push_back_new(enc->surface_cache);
+	*slot = entry;
+	return slot;
+}
 
-fail:
-	vaapi_destroy_surface(out);
-	return false;
+static AVFrame *vaapi_alloc_hwframe(struct vaapi_encoder *enc)
+{
+	AVFrame *frame = av_frame_alloc();
+	if (!frame) {
+		warn("Failed to allocate hw frame");
+		return NULL;
+	}
+
+	int ret = av_hwframe_get_buffer(enc->vaframes_ref, frame, 0);
+	if (ret < 0) {
+		warn("Failed to get hw frame buffer: %s", av_err2str(ret));
+		av_frame_free(&frame);
+		return NULL;
+	}
+
+	return frame;
 }
 
 static inline void flush_remaining_packets(struct vaapi_encoder *enc)
@@ -484,6 +533,8 @@ static void vaapi_destroy(void *data)
 
 	if (enc->initialized)
 		flush_remaining_packets(enc);
+
+	vaapi_clear_surface_cache(enc);
 
 	av_packet_free(&enc->packet);
 	avcodec_free_context(&enc->context);
@@ -547,15 +598,32 @@ fail:
 
 static inline bool vaapi_test_texencode(struct vaapi_encoder *enc)
 {
-	struct vaapi_surface surface;
-
 	if (obs_encoder_scaling_enabled(enc->encoder) && !obs_encoder_gpu_scaling_enabled(enc->encoder))
 		return false;
 
+	const AVPixFmtDescriptor *fmt_desc = av_pix_fmt_desc_get(enc->context->pix_fmt);
+	if (!fmt_desc) {
+		warn("Failed to get pix fmt descriptor");
+		return false;
+	}
+
+	AVFrame *frame = vaapi_alloc_hwframe(enc);
+	if (!frame)
+		return false;
+
+	VASurfaceID surface_id = (VASurfaceID)(uintptr_t)frame->data[3];
+	VADRMPRIMESurfaceDescriptor desc;
+	if (!vaapi_export_surface(enc, surface_id, &desc)) {
+		av_frame_free(&frame);
+		return false;
+	}
+
 	obs_enter_graphics();
-	bool success = vaapi_create_surface(enc, &surface);
-	vaapi_destroy_surface(&surface);
+	bool success = vaapi_import_exported_surface(enc, surface_id, &desc, fmt_desc) != NULL;
 	obs_leave_graphics();
+
+	vaapi_close_exported_surface(&desc);
+	av_frame_free(&frame);
 	return success;
 }
 
@@ -766,50 +834,89 @@ static bool vaapi_encode_tex(void *data, struct encoder_texture *texture, int64_
 	UNUSED_PARAMETER(next_key);
 
 	struct vaapi_encoder *enc = data;
-	struct vaapi_surface surface;
+	AVFrame *hwframe = NULL;
+	VADRMPRIMESurfaceDescriptor desc;
+	const AVPixFmtDescriptor *fmt_desc = NULL;
+	bool exported = false;
 	int ret;
 
 	*received_packet = false;
 
-	obs_enter_graphics();
-
-	// Destroyed piecemeal to avoid taking the graphics lock again.
-	if (!vaapi_create_surface(enc, &surface)) {
+	hwframe = vaapi_alloc_hwframe(enc);
+	if (!hwframe) {
 		warn("vaapi_encode_tex: failed to create texture hw frame");
-		obs_leave_graphics();
 		return false;
 	}
 
-	for (uint32_t i = 0; i < surface.num_textures; ++i) {
-		if (!texture->tex[i]) {
-			warn("vaapi_encode_tex: unexpected number of textures");
-			obs_leave_graphics();
+	VASurfaceID surface_id = (VASurfaceID)(uintptr_t)hwframe->data[3];
+	struct vaapi_cached_surface *cached = vaapi_find_cached_surface(enc, surface_id);
+
+	if (cached) {
+		/* Wait for any previous VA encode to finish before rewriting this surface. */
+		VAStatus status = vaSyncSurface(enc->va_dpy, surface_id);
+		if (status != VA_STATUS_SUCCESS) {
+			warn("vaapi_encode_tex: failed to sync VA surface: %s", vaErrorStr(status));
 			goto fail;
 		}
-		gs_copy_texture(surface.textures[i], texture->tex[i]);
-		gs_texture_destroy(surface.textures[i]);
+	} else {
+		fmt_desc = av_pix_fmt_desc_get(enc->context->pix_fmt);
+		if (!fmt_desc) {
+			warn("Failed to get pix fmt descriptor");
+			goto fail;
+		}
+		if (!vaapi_export_surface(enc, surface_id, &desc))
+			goto fail;
+		exported = true;
 	}
 
-	gs_flush();
+	obs_enter_graphics();
+
+	if (!cached) {
+		cached = vaapi_import_exported_surface(enc, surface_id, &desc, fmt_desc);
+		if (!cached) {
+			obs_leave_graphics();
+			vaapi_close_exported_surface(&desc);
+			goto fail;
+		}
+	}
+
+	bool copy_ok = true;
+	for (uint32_t i = 0; i < cached->num_textures; ++i) {
+		if (!texture->tex[i]) {
+			warn("vaapi_encode_tex: unexpected number of textures");
+			copy_ok = false;
+			break;
+		}
+		gs_copy_texture(cached->textures[i], texture->tex[i]);
+	}
+
+	if (copy_ok)
+		gs_flush();
 
 	obs_leave_graphics();
 
+	if (exported)
+		vaapi_close_exported_surface(&desc);
+
+	if (!copy_ok)
+		goto fail;
+
 	enc->vframe->pts = pts;
 
-	ret = av_frame_copy_props(surface.frame, enc->vframe);
+	ret = av_frame_copy_props(hwframe, enc->vframe);
 	if (ret < 0) {
 		warn("vaapi_encode_tex: failed to copy props to hw frame: %s", av_err2str(ret));
 		goto fail;
 	}
 
-	if (!vaapi_encode_internal(enc, surface.frame, packet, received_packet))
+	if (!vaapi_encode_internal(enc, hwframe, packet, received_packet))
 		goto fail;
 
-	av_frame_free(&surface.frame);
+	av_frame_free(&hwframe);
 	return true;
 
 fail:
-	av_frame_free(&surface.frame);
+	av_frame_free(&hwframe);
 	return false;
 }
 

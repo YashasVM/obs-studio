@@ -63,6 +63,8 @@ static bool create_pixel_unpack_buffer(struct gs_texture_2d *tex)
 		size /= 8;
 	}
 
+	tex->unpack_buffer_size = size;
+
 	glBufferData(GL_PIXEL_UNPACK_BUFFER, size, 0, GL_DYNAMIC_DRAW);
 	if (!gl_success("glBufferData"))
 		success = false;
@@ -192,19 +194,26 @@ bool gs_texture_map(gs_texture_t *tex, uint8_t **ptr, uint32_t *linesize)
 		goto fail;
 	}
 
+	gl_clear_errors("gs_texture_map");
 	if (!gl_bind_buffer(GL_PIXEL_UNPACK_BUFFER, tex2d->unpack_buffer))
-		goto fail;
+		goto unbind;
 
-	*ptr = glMapBuffer(GL_PIXEL_UNPACK_BUFFER, GL_WRITE_ONLY);
-	if (!gl_success("glMapBuffer"))
-		goto fail;
+	uint8_t *mapped = glMapBufferRange(GL_PIXEL_UNPACK_BUFFER, 0, tex2d->unpack_buffer_size,
+					   GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT);
+	if (!mapped) {
+		gl_success("glMapBufferRange");
+		goto unbind;
+	}
 
 	gl_bind_buffer(GL_PIXEL_UNPACK_BUFFER, 0);
+	*ptr = mapped;
 
 	*linesize = tex2d->width * gs_get_format_bpp(tex->format) / 8;
 	*linesize = (*linesize + 3) & 0xFFFFFFFC;
 	return true;
 
+unbind:
+	gl_bind_buffer(GL_PIXEL_UNPACK_BUFFER, 0);
 fail:
 	blog(LOG_ERROR, "gs_texture_map (GL) failed");
 	return false;
@@ -216,19 +225,19 @@ void gs_texture_unmap(gs_texture_t *tex)
 	if (!is_texture_2d(tex, "gs_texture_unmap"))
 		goto failed;
 
+	gl_clear_errors("gs_texture_unmap");
 	if (!gl_bind_buffer(GL_PIXEL_UNPACK_BUFFER, tex2d->unpack_buffer))
 		goto failed;
 
-	glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER);
-	if (!gl_success("glUnmapBuffer"))
+	const GLboolean valid = glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER);
+	if (!gl_success("glUnmapBuffer") || !valid)
 		goto failed;
 
 	if (!gl_bind_texture(GL_TEXTURE_2D, tex2d->base.texture))
 		goto failed;
 
-	glTexImage2D(GL_TEXTURE_2D, 0, tex->gl_internal_format, tex2d->width, tex2d->height, 0, tex->gl_format,
-		     tex->gl_type, 0);
-	if (!gl_success("glTexImage2D"))
+	glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, tex2d->width, tex2d->height, tex->gl_format, tex->gl_type, 0);
+	if (!gl_success("glTexSubImage2D"))
 		goto failed;
 
 	gl_bind_buffer(GL_PIXEL_UNPACK_BUFFER, 0);

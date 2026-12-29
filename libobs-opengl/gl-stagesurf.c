@@ -201,27 +201,35 @@ enum gs_color_format gs_stagesurface_get_color_format(const gs_stagesurf_t *stag
 
 bool gs_stagesurface_map(gs_stagesurf_t *stagesurf, uint8_t **data, uint32_t *linesize)
 {
+	gl_clear_errors("gs_stagesurface_map");
 	if (!gl_bind_buffer(GL_PIXEL_PACK_BUFFER, stagesurf->pack_buffer))
 		goto fail;
 
-	*data = glMapBuffer(GL_PIXEL_PACK_BUFFER, GL_READ_ONLY);
-	if (!gl_success("glMapBuffer"))
+	uint8_t *mapped = glMapBuffer(GL_PIXEL_PACK_BUFFER, GL_READ_ONLY);
+	if (!mapped) {
+		gl_success("glMapBuffer");
 		goto fail;
+	}
 
 	gl_bind_buffer(GL_PIXEL_PACK_BUFFER, 0);
 
+	*data = mapped;
 	*linesize = stagesurf->bytes_per_pixel * stagesurf->width;
 	return true;
 
 fail:
+	gl_bind_buffer(GL_PIXEL_PACK_BUFFER, 0);
 	blog(LOG_ERROR, "stagesurf_map (GL) failed");
 	return false;
 }
 
 void gs_stagesurface_unmap(gs_stagesurf_t *stagesurf)
 {
-	if (!gl_bind_buffer(GL_PIXEL_PACK_BUFFER, stagesurf->pack_buffer))
+	gl_clear_errors("gs_stagesurface_unmap");
+	if (!gl_bind_buffer(GL_PIXEL_PACK_BUFFER, stagesurf->pack_buffer)) {
+		gl_bind_buffer(GL_PIXEL_PACK_BUFFER, 0);
 		return;
+	}
 
 	glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
 	gl_success("glUnmapBuffer");

@@ -87,6 +87,21 @@ static inline bool gl_success(const char *funcname)
 	return true;
 }
 
+/* Discard errors from earlier commands before a checked operation. */
+static inline void gl_clear_errors(const char *next_operation)
+{
+	const GLenum first_error = glGetError();
+	if (first_error == GL_NO_ERROR)
+		return;
+
+	for (int i = 0; i < 8; i++) {
+		if (glGetError() == GL_NO_ERROR)
+			break;
+	}
+	blog(LOG_WARNING, "Stale GL error before %s: %s (0x%X)", next_operation, gl_error_to_str(first_error),
+	     first_error);
+}
+
 static inline bool gl_gen_textures(GLsizei num_texture, GLuint *textures)
 {
 	glGenTextures(num_texture, textures);
