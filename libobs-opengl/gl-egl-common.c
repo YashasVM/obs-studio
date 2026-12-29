@@ -260,8 +260,7 @@ struct gs_texture *gl_egl_create_dmabuf_image(EGLDisplay egl_display, unsigned i
 
 	texture =
 		gl_egl_create_texture_from_eglimage(egl_display, width, height, color_format, GL_TEXTURE_2D, egl_image);
-	if (texture)
-		eglDestroyImage(egl_display, egl_image);
+	eglDestroyImage(egl_display, egl_image);
 
 	return texture;
 }
