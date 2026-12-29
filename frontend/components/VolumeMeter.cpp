@@ -7,6 +7,7 @@
 #include <QSet>
 #include <QStyleOption>
 #include <QTimer>
+#include <QWindow>
 
 #include <functional>
 
@@ -35,13 +36,13 @@ public:
 	void watch(QWidget *topLevel, std::function<void()> callback)
 	{
 		onVisibilityChanged = std::move(callback);
-		if (!topLevel || watched.contains(topLevel)) {
+		if (!topLevel) {
 			return;
 		}
-		watched.insert(topLevel);
-		topLevel->installEventFilter(this);
-		connect(topLevel, &QObject::destroyed, this,
-			[this, topLevel]() { watched.remove(topLevel); });
+		watchObject(topLevel);
+		if (QWindow *win = topLevel->windowHandle()) {
+			watchObject(win);
+		}
 	}
 
 protected:
@@ -51,6 +52,7 @@ protected:
 		case QEvent::WindowStateChange:
 		case QEvent::Show:
 		case QEvent::Hide:
+		case QEvent::Expose:
 			if (onVisibilityChanged) {
 				onVisibilityChanged();
 			}
@@ -62,7 +64,17 @@ protected:
 	}
 
 private:
-	QSet<QWidget *> watched;
+	void watchObject(QObject *obj)
+	{
+		if (!obj || watched.contains(obj)) {
+			return;
+		}
+		watched.insert(obj);
+		obj->installEventFilter(this);
+		connect(obj, &QObject::destroyed, this, [this, obj]() { watched.remove(obj); });
+	}
+
+	QSet<QObject *> watched;
 	std::function<void()> onVisibilityChanged;
 };
 
@@ -454,7 +466,9 @@ void VolumeMeter::updateEffectiveVisibility()
 	if (top) {
 		watchTopLevelWindow(top);
 	}
-	bool visible = isVisible() && top && top->isVisible() && !top->isMinimized();
+	QWindow *topWin = top ? top->windowHandle() : nullptr;
+	bool visible = isVisible() && top && top->isVisible() && !top->isMinimized() &&
+		       (!topWin || topWin->isExposed());
 	bool wasVisible = effectivelyVisible.exchange(visible, std::memory_order_relaxed);
 	if (visible && !wasVisible) {
 		invalidateDrawnState();

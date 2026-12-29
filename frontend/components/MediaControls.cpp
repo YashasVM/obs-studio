@@ -5,6 +5,7 @@
 
 #include <QEvent>
 #include <QToolTip>
+#include <QWindow>
 
 #include "moc_MediaControls.cpp"
 
@@ -93,12 +94,16 @@ MediaControls::~MediaControls()
 	if (watchedWindow) {
 		watchedWindow->removeEventFilter(this);
 	}
+	if (watchedNativeWindow) {
+		watchedNativeWindow->removeEventFilter(this);
+	}
 }
 
 bool MediaControls::IsEffectivelyVisible() const
 {
 	QWidget *top = window();
-	return isVisible() && top && top->isVisible() && !top->isMinimized();
+	QWindow *topWin = top ? top->windowHandle() : nullptr;
+	return isVisible() && top && top->isVisible() && !top->isMinimized() && (!topWin || topWin->isExposed());
 }
 
 void MediaControls::InvalidateLabelCache()
@@ -117,6 +122,17 @@ void MediaControls::SyncMediaTimerToVisibility()
 		watchedWindow = top;
 		if (watchedWindow) {
 			watchedWindow->installEventFilter(this);
+		}
+	}
+
+	QWindow *topWin = top ? top->windowHandle() : nullptr;
+	if (topWin != watchedNativeWindow) {
+		if (watchedNativeWindow) {
+			watchedNativeWindow->removeEventFilter(this);
+		}
+		watchedNativeWindow = topWin;
+		if (watchedNativeWindow) {
+			watchedNativeWindow->installEventFilter(this);
 		}
 	}
 
@@ -158,11 +174,12 @@ void MediaControls::changeEvent(QEvent *event)
 
 bool MediaControls::eventFilter(QObject *obj, QEvent *event)
 {
-	if (obj == watchedWindow) {
+	if (obj == watchedWindow || obj == watchedNativeWindow) {
 		switch (event->type()) {
 		case QEvent::WindowStateChange:
 		case QEvent::Show:
 		case QEvent::Hide:
+		case QEvent::Expose:
 			SyncMediaTimerToVisibility();
 			break;
 		default:

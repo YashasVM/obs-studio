@@ -7,6 +7,7 @@
 #include <QWidget>
 
 class Ui_MediaControls;
+class QWindow;
 
 class MediaControls : public QWidget {
 	Q_OBJECT
@@ -25,6 +26,7 @@ private:
 	int lastDurationSec = -1;
 	bool lastCountDownTimer = false;
 	QPointer<QWidget> watchedWindow;
+	QPointer<QWindow> watchedNativeWindow;
 
 	QString FormatSeconds(int totalSeconds);
 	void StartMediaTimer();
