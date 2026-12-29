@@ -30,6 +30,9 @@ extern "C" {
 
 #define PACK64(a, b) (((uint64_t)a << 32) | ((uint64_t)b & 0xffffffff))
 
+void v4l2_defaults(obs_data_t *settings);
+obs_properties_t *v4l2_input_properties(obs_source_t *source, bool encoded_only);
+
 /**
  * Data structure for mapped buffers
  */
