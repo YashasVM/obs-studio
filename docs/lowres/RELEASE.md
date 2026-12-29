@@ -1,4 +1,4 @@
-# OBS Studio Low-Resource `33.0.1-lowres.1` (Ubuntu 26.04) — Draft Release Notes
+# OBS Studio Low-Resource `33.0.1-lowres.1` (Ubuntu 26.04)
 
 > **Target workload:** Ubuntu 26.04 x86_64 (X11/EGL) on low-power hardware
 > (reference machine `t3os-1`: AMD A4-9125, Radeon R3, 7 GB RAM), streaming
@@ -13,36 +13,58 @@ preserving `libobs` 33.0.1 ABI so existing plugins continue to load):
 
 - **Hotkey polling (`libobs`):** Skips X11 modifier-key polling when no hotkeys
   are bound.
-- **V4L2 GPU decode capture (`linux-v4l2`)** *(pending/merged PR #1)*: Adds a
+- **V4L2 GPU decode capture (`linux-v4l2`)** (#1): Adds a
   VAAPI GPU-decoded MJPEG/H.264 V4L2 source with cached DRM PRIME/DMA-BUF
-  imports and deadline-paced frame presentation.
+  imports and deadline-paced frame presentation. **Add it as "Video Capture Device
+  (V4L2, GPU decode)"**; the standard "Video Capture Device (V4L2)" source is
+  unchanged and does not get this saving.
 - **OpenGL render & VAAPI encode loop (`libobs-opengl`, `libobs`, `obs-ffmpeg`)**
-  *(pending/merged PR #2)*: Uses invalidated PBO `glTexSubImage2D` uploads,
+  (#2): Uses invalidated PBO `glTexSubImage2D` uploads,
   caches VAAPI DMA-BUF texture imports per surface, skips redundant `gs_begin_frame`
   and hidden-preview work, and caches X11 child-window geometry.
 - **Audio mixing, volume meters & FLV/RTMP send (`libobs`, `obs-outputs`)**
-  *(pending/merged PR #3)*: Clears and mixes only active audio tracks, skips
+  (#3): Clears and mixes only active audio tracks, skips
   unclamped copies when unused, fuses SSE2 volmeter peak/RMS passes, and removes
   per-packet allocations/copies on the FLV/RTMP send path.
 - **Frontend idle wakeups & opt-in Low Resource Mode (`frontend`)**
-  *(pending/merged PR #4)*: Pauses hidden/minimized displays and idle volume
+  (#4): Pauses hidden/minimized displays and idle volume
   meters, reduces media-control polling, and adds opt-in **Settings > Advanced >
   Low resource mode** (`--low-resource`) with ~10 Hz meters and staggered ~10 fps
   preview (program output stays at full frame rate).
+- **VAAPI bitrate fix (`obs-ffmpeg`)** (#2): On AMD, the encoder used only a
+  fraction of the configured bitrate in the first seconds (1.2 Mbps or less with
+  12 Mbps set), which looked blurry. It now starts at about 10 Mbps and holds 12.
+- **Clean exit with SRT sources:** Ubuntu's FFmpeg and OBS each loaded a
+  different build of the SRT library, which corrupted memory and crashed OBS on
+  exit after an SRT source such as OpenStream had been used. This package loads
+  only one.
 - **Side-by-side Ubuntu 26.04 packaging:** Installs under `/opt/obs-studio-lowres`
   as package `obs-studio-lowres` with launcher `obs-lowres`, a separate desktop
   entry, and version string `33.0.1-lowres.1` in About and logs.
 
-### Measured numbers on reference hardware (`t3os-1`)
+### Measured on the reference machine (`t3os-1`)
 
-> **[TODO — fill measured numbers before publishing; do not estimate]**
->
-> | Metric (1080p30 HDMI-to-USB MJPEG -> VAAPI H.264 -> RTMP) | Stock OBS 33.0.1 | `33.0.1-lowres.1` | Delta |
-> |---|---:|---:|---:|
-> | Total OBS CPU % (mean / p95 / max, 1 s windows) | `[TODO]` | `[TODO]` | `[TODO]` |
-> | Skipped / lagged frames (over `[TODO]` min) | `[TODO]` | `[TODO]` | `[TODO]` |
-> | Wakeups/s (idle / streaming) | `[TODO]` | `[TODO]` | `[TODO]` |
-> | RSS memory (MB) | `[TODO]` | `[TODO]` | `[TODO]` |
+1080p30, AMD VAAPI H.264. CPU is a percentage of one core; the machine has two,
+so its total is 200%.
+
+| | Ubuntu's OBS 32.1 | `33.0.1-lowres.1` |
+|---|---:|---:|
+| HDMI capture stick (simulated), streaming: OBS CPU, average | 46–56% | 15% |
+| Same, highest 1-second value | 47–60% | 19% over 10 minutes |
+| Same, lost frames | 0 in 50 s | 0 in 10 minutes |
+| Same, whole-system CPU | 58–85% | 27% |
+| Same, OBS memory | 211–213 MB | 179 MB |
+| Phone through OpenStream (simulated), recording: OBS CPU, average | 43–45% | 40–41% |
+
+The HDMI source was a virtual V4L2 device playing recorded MJPEG, and the phone
+was a simulated SRT sender. The phone row also compares two OpenStream plugins:
+before and after the v1.7.0 fixes. The new one shows every frame, where the old
+one repeated and skipped about four a second.
+
+A 10-minute YouTube stream from the simulated phone (1080p30, 8 Mbps, also
+recording) averaged 45% CPU with a 51% peak. No frames were lost to rendering,
+encoding or the network, and no frame was repeated or skipped after the first
+three seconds.
 
 ---
 
@@ -168,25 +190,9 @@ OBS's Linux plugin loader (`PluginModuleLoader_Linux`) searches:
 - **System-wide distro plugins:** Third-party plugins installed only in
   `/usr/lib/x86_64-linux-gnu/obs-plugins/` are not loaded automatically (see
   *Plugins & OpenStream* above).
-- **Hardware validation:** `[TODO — note any hardware/capture/Wayland caveats observed on t3os-1]`.
+- **Hardware validation:** Measured on X11 on one AMD machine, with a simulated
+  capture stick. Real capture sticks, Wayland, and Intel or NVIDIA GPUs have not
+  been tested.
+- **Ubuntu's own OBS** still loads two SRT libraries and can crash on exit; only
+  this package is fixed.
 
----
-
-## Maintainer release steps (remove before publishing)
-
-1. Fill in the `[TODO]` measured numbers from `t3os-1` above and remove this
-   section.
-2. Tag `low-resource` with `lowres-33.0.1-1` (produces version
-   `33.0.1-lowres.1`) and push the tag to `fork`:
-
-   ```bash
-   git tag lowres-33.0.1-1
-   git push fork lowres-33.0.1-1
-   ```
-
-3. Wait for **Low-Resource Ubuntu 26.04 Release** to go green, review the
-   generated **draft** GitHub release, and publish when ready.
-   *(Note: `lowres-*` tag pushes run the workflow from `low-resource` directly;
-   manual `workflow_dispatch` runs from the Actions tab also require either
-   setting `low-resource` as the fork's default branch or having
-   `.github/workflows/lowres-release.yaml` on the default branch.)*
