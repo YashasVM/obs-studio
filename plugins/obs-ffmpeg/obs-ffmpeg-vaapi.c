@@ -847,7 +847,14 @@ static bool vaapi_encode_tex(void *data, struct encoder_texture *texture, int64_
 	VASurfaceID surface_id = (VASurfaceID)(uintptr_t)hwframe->data[3];
 	struct vaapi_cached_surface *cached = vaapi_find_cached_surface(enc, surface_id);
 
-	if (!cached) {
+	if (cached) {
+		/* Wait for any previous VA encode to finish before rewriting this surface. */
+		VAStatus status = vaSyncSurface(enc->va_dpy, surface_id);
+		if (status != VA_STATUS_SUCCESS) {
+			warn("vaapi_encode_tex: failed to sync VA surface: %s", vaErrorStr(status));
+			goto fail;
+		}
+	} else {
 		fmt_desc = av_pix_fmt_desc_get(enc->context->pix_fmt);
 		if (!fmt_desc) {
 			warn("Failed to get pix fmt descriptor");
