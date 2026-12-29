@@ -2,7 +2,11 @@ uniform float4x4 ViewProj;
 uniform texture2d image;
 uniform texture2d chroma;
 uniform float2 luma_scale;
+uniform float2 luma_min;
+uniform float2 luma_max;
 uniform float2 chroma_scale;
+uniform float2 chroma_min;
+uniform float2 chroma_max;
 uniform float visible_width;
 uniform float packed_width;
 uniform float4 color_row0;
@@ -21,10 +25,12 @@ struct VertData {
 	float2 uv : TEXCOORD0;
 };
 
-VertData VSDefault(VertData input)
+VertData VSDefault(VertData vert_in)
 {
-	input.pos = mul(float4(input.pos.xyz, 1.0), ViewProj);
-	return input;
+	VertData vert_out;
+	vert_out.pos = mul(float4(vert_in.pos.xyz, 1.0), ViewProj);
+	vert_out.uv = vert_in.uv;
+	return vert_out;
 }
 
 float3 SRGBToLinear(float3 rgb)
@@ -40,40 +46,44 @@ float4 ConvertYUV(float y, float2 uv)
 	return float4(linear_srgb ? SRGBToLinear(rgb) : rgb, 1.0);
 }
 
-float4 PSNV12(VertData input) : TARGET
+float4 PSNV12(VertData vert_in) : TARGET
 {
-	float y = image.Sample(linear_clamp, input.uv * luma_scale).r;
-	float2 uv = chroma.Sample(linear_clamp, input.uv * chroma_scale).rg;
+	float2 luma_uv = clamp(vert_in.uv * luma_scale, luma_min, luma_max);
+	float2 chroma_uv = clamp(vert_in.uv * chroma_scale, chroma_min, chroma_max);
+	float y = image.Sample(linear_clamp, luma_uv).r;
+	float2 uv = chroma.Sample(linear_clamp, chroma_uv).rg;
 	return ConvertYUV(y, uv);
 }
 
 float PackedLuma(float x, float y)
 {
 	float pair = floor(x * 0.5);
-	float4 samples = image.Sample(linear_clamp, float2((pair + 0.5) / packed_width, y));
+	float u = clamp((pair + 0.5) / packed_width, chroma_min.x, chroma_max.x);
+	float4 samples = image.Sample(linear_clamp, float2(u, y));
 	return lerp(samples.r, samples.b, x - pair * 2.0);
 }
 
-float4 PSYUYV(VertData input) : TARGET
+float4 PSYUYV(VertData vert_in) : TARGET
 {
-	float x = clamp(input.uv.x * visible_width - 0.5, 0.0, visible_width - 1.0);
+	float x = clamp(vert_in.uv.x * visible_width - 0.5, 0.0, visible_width - 1.0);
 	float left = floor(x);
-	float row = input.uv.y * luma_scale.y;
+	float row = clamp(vert_in.uv.y * luma_scale.y, luma_min.y, luma_max.y);
 	float y = lerp(PackedLuma(left, row), PackedLuma(min(left + 1.0, visible_width - 1.0), row), x - left);
-	float2 uv = image.Sample(linear_clamp, float2((x + 0.5) * 0.5 / packed_width, row)).ga;
+	float chroma_u = clamp((x + 0.5) * 0.5 / packed_width, chroma_min.x, chroma_max.x);
+	float2 uv = image.Sample(linear_clamp, float2(chroma_u, row)).ga;
 	return ConvertYUV(y, uv);
 }
 
 technique DrawNV12 {
 	pass {
-		vertex_shader = VSDefault(input);
-		pixel_shader = PSNV12(input);
+		vertex_shader = VSDefault(vert_in);
+		pixel_shader = PSNV12(vert_in);
 	}
 }
 
 technique DrawYUYV {
 	pass {
-		vertex_shader = VSDefault(input);
-		pixel_shader = PSYUYV(input);
+		vertex_shader = VSDefault(vert_in);
+		pixel_shader = PSYUYV(vert_in);
 	}
 }

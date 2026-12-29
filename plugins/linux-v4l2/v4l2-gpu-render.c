@@ -37,7 +37,11 @@ struct v4l2_gpu_render {
 	gs_eparam_t *image;
 	gs_eparam_t *chroma;
 	gs_eparam_t *luma_scale;
+	gs_eparam_t *luma_min;
+	gs_eparam_t *luma_max;
 	gs_eparam_t *chroma_scale;
+	gs_eparam_t *chroma_min;
+	gs_eparam_t *chroma_max;
 	gs_eparam_t *visible_width;
 	gs_eparam_t *packed_width;
 	gs_eparam_t *linear_srgb;
@@ -47,6 +51,7 @@ struct v4l2_gpu_render {
 	uint32_t *formats;
 	size_t num_formats;
 	bool can_import;
+	bool fence_failed;
 
 	AVBufferRef *pool;
 	DARRAY(struct surface_texture) surfaces;
@@ -57,6 +62,47 @@ struct v4l2_gpu_render {
 	bool ready;
 	gs_texture_t *software;
 };
+
+static bool resolve_colorspace(enum AVColorSpace colorspace, enum video_colorspace *out)
+{
+	switch (colorspace) {
+	case AVCOL_SPC_BT470BG:
+	case AVCOL_SPC_SMPTE170M:
+		*out = VIDEO_CS_601;
+		return true;
+	case AVCOL_SPC_BT709:
+		*out = VIDEO_CS_709;
+		return true;
+	case AVCOL_SPC_BT2020_NCL:
+		*out = VIDEO_CS_2100_PQ;
+		return true;
+	default:
+		return false;
+	}
+}
+
+static bool supported_transfer(enum AVColorTransferCharacteristic trc)
+{
+	switch (trc) {
+	case AVCOL_TRC_UNSPECIFIED:
+	case AVCOL_TRC_BT709:
+	case AVCOL_TRC_GAMMA22:
+	case AVCOL_TRC_GAMMA28:
+	case AVCOL_TRC_SMPTE170M:
+	case AVCOL_TRC_IEC61966_2_1:
+	case AVCOL_TRC_BT2020_10:
+	case AVCOL_TRC_BT2020_12:
+		return true;
+	default:
+		return false;
+	}
+}
+
+bool v4l2_gpu_render_supports_color(const AVFrame *frame)
+{
+	enum video_colorspace space;
+	return frame && supported_transfer(frame->color_trc) && resolve_colorspace(frame->colorspace, &space);
+}
 
 static bool can_import_format(const struct v4l2_gpu_render *render, uint32_t format)
 {
@@ -164,6 +210,24 @@ static void clear_pool(struct v4l2_gpu_render *render)
 	av_buffer_unref(&render->pool);
 }
 
+static void recover_fence_failure(struct v4l2_gpu_render *render)
+{
+	glFinish();
+	for (size_t i = 0; i < OBS_COUNTOF(render->retired); i++) {
+		struct retired_surface *surface = &render->retired[i];
+		if (surface->fence) {
+			glDeleteSync(surface->fence);
+			surface->fence = NULL;
+		}
+		av_frame_free(&surface->frame);
+	}
+	av_frame_free(&render->current);
+	render->sampled = false;
+	render->ready = false;
+	render->fence_failed = true;
+	render->can_import = false;
+}
+
 struct v4l2_gpu_render *v4l2_gpu_render_create(void)
 {
 	struct v4l2_gpu_render *render = bzalloc(sizeof(*render));
@@ -178,29 +242,51 @@ struct v4l2_gpu_render *v4l2_gpu_render_create(void)
 		return render;
 
 	char *path = obs_module_file("v4l2-gpu.effect");
+	char *error_string = NULL;
 	if (path)
-		render->effect = gs_effect_create_from_file(path, NULL);
-	bfree(path);
-	if (!render->effect)
+		render->effect = gs_effect_create_from_file(path, &error_string);
+	if (!render->effect) {
+		blog(LOG_WARNING, "Could not load v4l2-gpu.effect: %s",
+		     error_string ? error_string : "file missing or invalid");
+		bfree(error_string);
+		bfree(path);
 		return render;
+	}
+	bfree(error_string);
+	bfree(path);
 
 	render->image = gs_effect_get_param_by_name(render->effect, "image");
 	render->chroma = gs_effect_get_param_by_name(render->effect, "chroma");
 	render->luma_scale = gs_effect_get_param_by_name(render->effect, "luma_scale");
+	render->luma_min = gs_effect_get_param_by_name(render->effect, "luma_min");
+	render->luma_max = gs_effect_get_param_by_name(render->effect, "luma_max");
 	render->chroma_scale = gs_effect_get_param_by_name(render->effect, "chroma_scale");
+	render->chroma_min = gs_effect_get_param_by_name(render->effect, "chroma_min");
+	render->chroma_max = gs_effect_get_param_by_name(render->effect, "chroma_max");
 	render->visible_width = gs_effect_get_param_by_name(render->effect, "visible_width");
 	render->packed_width = gs_effect_get_param_by_name(render->effect, "packed_width");
 	render->linear_srgb = gs_effect_get_param_by_name(render->effect, "linear_srgb");
 	render->color_rows[0] = gs_effect_get_param_by_name(render->effect, "color_row0");
 	render->color_rows[1] = gs_effect_get_param_by_name(render->effect, "color_row1");
 	render->color_rows[2] = gs_effect_get_param_by_name(render->effect, "color_row2");
+
+	if (!render->image || !render->chroma || !render->luma_scale || !render->luma_min || !render->luma_max ||
+	    !render->chroma_scale || !render->chroma_min || !render->chroma_max || !render->visible_width ||
+	    !render->packed_width || !render->linear_srgb || !render->color_rows[0] || !render->color_rows[1] ||
+	    !render->color_rows[2]) {
+		blog(LOG_WARNING, "v4l2-gpu.effect is missing required parameters");
+		gs_effect_destroy(render->effect);
+		render->effect = NULL;
+		return render;
+	}
+
 	render->can_import = true;
 	return render;
 }
 
 bool v4l2_gpu_render_can_import(const struct v4l2_gpu_render *render)
 {
-	return render->can_import;
+	return render->can_import && !render->fence_failed;
 }
 
 bool v4l2_gpu_render_pending(const struct v4l2_gpu_render *render)
@@ -211,7 +297,7 @@ bool v4l2_gpu_render_pending(const struct v4l2_gpu_render *render)
 	return false;
 }
 
-void v4l2_gpu_render_collect(struct v4l2_gpu_render *render)
+bool v4l2_gpu_render_collect(struct v4l2_gpu_render *render)
 {
 	for (size_t i = 0; i < OBS_COUNTOF(render->retired); i++) {
 		struct retired_surface *surface = &render->retired[i];
@@ -221,15 +307,25 @@ void v4l2_gpu_render_collect(struct v4l2_gpu_render *render)
 		const GLenum status = glClientWaitSync(surface->fence, GL_SYNC_FLUSH_COMMANDS_BIT, 0);
 		if (status == GL_ALREADY_SIGNALED || status == GL_CONDITION_SATISFIED) {
 			glDeleteSync(surface->fence);
+			surface->fence = NULL;
 			av_frame_free(&surface->frame);
+		} else if (status == GL_WAIT_FAILED) {
+			blog(LOG_WARNING, "GL sync wait failed, falling back to software decoding");
+			recover_fence_failure(render);
+			return false;
 		}
 	}
+	return !render->fence_failed;
 }
 
 static bool retire_current(struct v4l2_gpu_render *render)
 {
 	if (!render->sampled) {
 		av_frame_free(&render->current);
+		return true;
+	}
+	if (render->fence_failed) {
+		recover_fence_failure(render);
 		return true;
 	}
 
@@ -241,8 +337,11 @@ static bool retire_current(struct v4l2_gpu_render *render)
 		/* All OBS draws use this context. Fence the last possible
 		 * read before returning the surface to the decoder pool. */
 		surface->fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-		if (!surface->fence)
+		if (!surface->fence) {
+			blog(LOG_WARNING, "GL fence creation failed, falling back to software decoding");
+			recover_fence_failure(render);
 			return false;
+		}
 		surface->frame = render->current;
 		render->current = NULL;
 		render->sampled = false;
@@ -254,7 +353,7 @@ static bool retire_current(struct v4l2_gpu_render *render)
 bool v4l2_gpu_render_clear(struct v4l2_gpu_render *render, bool reset_pool)
 {
 	render->ready = false;
-	if (!retire_current(render))
+	if (!retire_current(render) && !render->fence_failed)
 		return false;
 
 	if (reset_pool)
@@ -269,10 +368,11 @@ void v4l2_gpu_render_destroy(struct v4l2_gpu_render *render)
 
 	for (size_t i = 0; i < OBS_COUNTOF(render->retired); i++) {
 		struct retired_surface *surface = &render->retired[i];
-		if (surface->frame) {
+		if (surface->fence) {
 			glDeleteSync(surface->fence);
-			av_frame_free(&surface->frame);
+			surface->fence = NULL;
 		}
+		av_frame_free(&surface->frame);
 	}
 	av_frame_free(&render->current);
 	clear_pool(render);
@@ -287,7 +387,7 @@ enum v4l2_present_result v4l2_gpu_render_present(struct v4l2_gpu_render *render,
 {
 	const AVFrame *next = *frame;
 	if (!retire_current(render))
-		return V4L2_RENDER_BUSY;
+		return render->fence_failed ? V4L2_SYNC_FAILED : V4L2_RENDER_BUSY;
 
 	render->ready = false;
 	if (next->format == AV_PIX_FMT_BGRA) {
@@ -303,6 +403,11 @@ enum v4l2_present_result v4l2_gpu_render_present(struct v4l2_gpu_render *render,
 
 		gs_texture_set_image(render->software, next->data[0], next->linesize[0], false);
 	} else {
+		if (render->fence_failed)
+			return V4L2_SYNC_FAILED;
+		if (!v4l2_gpu_render_supports_color(next))
+			return V4L2_UNSUPPORTED_COLOR;
+
 		if (!render->pool || render->pool->data != next->hw_frames_ctx->data) {
 			clear_pool(render);
 			render->pool = av_buffer_ref(next->hw_frames_ctx);
@@ -331,7 +436,7 @@ enum v4l2_present_result v4l2_gpu_render_present(struct v4l2_gpu_render *render,
 
 void v4l2_gpu_render_draw(struct v4l2_gpu_render *render, uint32_t width, uint32_t height)
 {
-	if (!render->ready)
+	if (!render->ready || !width || !height)
 		return;
 
 	const bool linear = gs_get_linear_srgb();
@@ -348,23 +453,43 @@ void v4l2_gpu_render_draw(struct v4l2_gpu_render *render, uint32_t width, uint32
 		const float texture_width = gs_texture_get_width(surface->image);
 		const float texture_height = gs_texture_get_height(surface->image);
 		struct vec2 scale;
+		struct vec2 min_uv;
+		struct vec2 max_uv;
 		vec2_set(&scale, width / texture_width, height / texture_height);
+		vec2_set(&min_uv, 0.5f / texture_width, 0.5f / texture_height);
+		vec2_set(&max_uv, (width - 0.5f) / texture_width, (height - 0.5f) / texture_height);
 		gs_effect_set_vec2(render->luma_scale, &scale);
+		gs_effect_set_vec2(render->luma_min, &min_uv);
+		gs_effect_set_vec2(render->luma_max, &max_uv);
+
 		if (packed) {
+			const float vis_packed = (float)((width + 1) / 2);
+			vec2_set(&min_uv, 0.5f / texture_width, 0.5f / texture_height);
+			vec2_set(&max_uv, (vis_packed - 0.5f) / texture_width, (height - 0.5f) / texture_height);
+			gs_effect_set_vec2(render->chroma_min, &min_uv);
+			gs_effect_set_vec2(render->chroma_max, &max_uv);
 			gs_effect_set_float(render->visible_width, width);
 			gs_effect_set_float(render->packed_width, texture_width);
 		} else {
-			vec2_set(&scale, width / (2.0f * gs_texture_get_width(surface->chroma)),
-				 height / (2.0f * gs_texture_get_height(surface->chroma)));
+			const float chroma_width = gs_texture_get_width(surface->chroma);
+			const float chroma_height = gs_texture_get_height(surface->chroma);
+			const float vis_cw = (float)((width + 1) / 2);
+			const float vis_ch = (float)((height + 1) / 2);
+			vec2_set(&scale, width / (2.0f * chroma_width), height / (2.0f * chroma_height));
+			vec2_set(&min_uv, 0.5f / chroma_width, 0.5f / chroma_height);
+			vec2_set(&max_uv, (vis_cw - 0.5f) / chroma_width, (vis_ch - 0.5f) / chroma_height);
 			gs_effect_set_vec2(render->chroma_scale, &scale);
+			gs_effect_set_vec2(render->chroma_min, &min_uv);
+			gs_effect_set_vec2(render->chroma_max, &max_uv);
 		}
 
 		float matrix[16];
-		const enum video_colorspace space = render->current->colorspace == AVCOL_SPC_BT709 ? VIDEO_CS_709
-													: VIDEO_CS_601;
+		enum video_colorspace space = VIDEO_CS_601;
+		resolve_colorspace(render->current->colorspace, &space);
 		const enum video_range_type range = render->current->color_range == AVCOL_RANGE_JPEG ? VIDEO_RANGE_FULL
 												    : VIDEO_RANGE_PARTIAL;
-		video_format_get_parameters(space, range, matrix, NULL, NULL);
+		video_format_get_parameters_for_format(space, range, packed ? VIDEO_FORMAT_YUY2 : VIDEO_FORMAT_NV12,
+						       matrix, NULL, NULL);
 		for (size_t i = 0; i < OBS_COUNTOF(render->color_rows); i++) {
 			struct vec4 row;
 			vec4_set(&row, matrix[i * 4], matrix[i * 4 + 1], matrix[i * 4 + 2], matrix[i * 4 + 3]);
