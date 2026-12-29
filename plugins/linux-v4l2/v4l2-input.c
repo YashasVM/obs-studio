@@ -246,6 +246,7 @@ static void *v4l2_thread(void *vptr)
 		blog(LOG_DEBUG, "%s: ts: %06ld buf id #%d, flags 0x%08X, seq #%d, len %d, used %d", data->device_id,
 		     buf.timestamp.tv_usec, buf.index, buf.flags, buf.sequence, buf.length, buf.bytesused);
 
+		int decoded = 1;
 		if (buf.flags & V4L2_BUF_FLAG_ERROR) {
 			blog(LOG_DEBUG, "skipping decoding of buffer with recoverable error-flag set");
 			goto continue_queue_buffer;
@@ -259,19 +260,24 @@ static void *v4l2_thread(void *vptr)
 		start = (uint8_t *)data->buffers.info[buf.index].start;
 
 		if (data->pixfmt == V4L2_PIX_FMT_MJPEG || data->pixfmt == V4L2_PIX_FMT_H264) {
-			if (v4l2_decode_frame(&out, start, buf.bytesused, &data->decoder) < 0) {
-				blog(LOG_ERROR, "failed to unpack jpeg or h264");
-				break;
-			}
+			decoded = v4l2_decode_frame(&out, start, buf.bytesused, &data->decoder);
 		} else {
 			for (uint_fast32_t i = 0; i < MAX_AV_PLANES; ++i)
 				out.data[i] = start + plane_offsets[i];
+			obs_source_output_video(data->source, &out);
 		}
-		obs_source_output_video(data->source, &out);
 
 	continue_queue_buffer:
 		if (v4l2_ioctl(data->dev, VIDIOC_QBUF, &buf) < 0) {
 			blog(LOG_ERROR, "%s: failed to enqueue buffer", data->device_id);
+			break;
+		}
+
+		/* Decoded planes belong to FFmpeg, so the driver can reuse its buffer now. */
+		if (decoded == 0)
+			obs_source_output_video(data->source, &out);
+		else if (decoded < 0) {
+			blog(LOG_ERROR, "failed to unpack jpeg or h264");
 			break;
 		}
 
@@ -291,7 +297,7 @@ static const char *v4l2_getname(void *unused)
 	return obs_module_text("V4L2Input");
 }
 
-static void v4l2_defaults(obs_data_t *settings)
+void v4l2_defaults(obs_data_t *settings)
 {
 	obs_data_set_default_int(settings, "input", -1);
 	obs_data_set_default_int(settings, "pixelformat", -1);
@@ -330,7 +336,7 @@ static void v4l2_props_set_enabled(obs_properties_t *props, obs_property_t *igno
 /*
  * List available devices
  */
-static void v4l2_device_list(obs_property_t *prop, obs_data_t *settings)
+static void v4l2_device_list(obs_property_t *prop, obs_data_t *settings, bool stable_id)
 {
 	DIR *dirp;
 	struct dirent *dp;
@@ -402,13 +408,15 @@ static void v4l2_device_list(obs_property_t *prop, obs_data_t *settings)
 			blog(LOG_DEBUG, "linux-v4l2: A format truncation may have occurred."
 					" This can be ignored since it is quite improbable.");
 
-		obs_property_list_add_string(prop, unique_device_name, device.array);
-		blog(LOG_INFO, "Found device '%s' at %s", video_cap.card, device.array);
+		char *device_id = stable_id ? v4l2_stable_device_path(fd, device.array) : bstrdup(device.array);
+		obs_property_list_add_string(prop, unique_device_name, device_id);
+		blog(LOG_INFO, "Found device '%s' at %s", video_cap.card, device_id);
 
 		/* check if this is the currently used device */
-		if (cur_device_name && !strcmp(cur_device_name, device.array))
+		if (cur_device_name && !strcmp(cur_device_name, device_id))
 			cur_device_found = true;
 
+		bfree(device_id);
 		v4l2_close(fd);
 	}
 
@@ -442,7 +450,7 @@ static void v4l2_input_list(int_fast32_t dev, obs_property_t *prop)
 /*
  * List formats for device
  */
-static void v4l2_format_list(int dev, obs_property_t *prop)
+static void v4l2_format_list(int dev, obs_property_t *prop, bool encoded_only)
 {
 	struct v4l2_fmtdesc fmt;
 	fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -457,7 +465,7 @@ static void v4l2_format_list(int dev, obs_property_t *prop)
 		if (fmt.flags & V4L2_FMT_FLAG_EMULATED)
 			dstr_cat(&buffer, " (Emulated)");
 
-		if (v4l2_to_obs_video_format(fmt.pixelformat) != VIDEO_FORMAT_NONE ||
+		if ((!encoded_only && v4l2_to_obs_video_format(fmt.pixelformat) != VIDEO_FORMAT_NONE) ||
 		    fmt.pixelformat == V4L2_PIX_FMT_MJPEG || fmt.pixelformat == V4L2_PIX_FMT_H264) {
 			obs_property_list_add_int(prop, buffer.array, fmt.pixelformat);
 			blog(LOG_INFO, "Pixelformat: %s (available)", buffer.array);
@@ -587,7 +595,7 @@ static void v4l2_framerate_list(int dev, uint_fast32_t pixelformat, uint_fast32_
 	case V4L2_FRMIVAL_TYPE_DISCRETE:
 		while (v4l2_ioctl(dev, VIDIOC_ENUM_FRAMEINTERVALS, &frmival) == 0) {
 			float fps = (float)frmival.discrete.denominator / frmival.discrete.numerator;
-			int pack = v4l2_pack_tuple(frmival.discrete.numerator, frmival.discrete.denominator);
+			int64_t pack = v4l2_pack_tuple(frmival.discrete.numerator, frmival.discrete.denominator);
 			dstr_printf(&buffer, "%.2f", fps);
 			obs_property_list_add_int(prop, buffer.array, pack);
 			frmival.index++;
@@ -650,7 +658,7 @@ static bool input_selected(obs_properties_t *props, obs_property_t *p, obs_data_
 		return false;
 
 	obs_property_t *prop = obs_properties_get(props, "pixelformat");
-	v4l2_format_list(dev, prop);
+	v4l2_format_list(dev, prop, obs_properties_get(props, "vaapi_render_node") != NULL);
 	v4l2_close(dev);
 
 	obs_property_modified(prop, settings);
@@ -670,8 +678,10 @@ static bool format_selected(obs_properties_t *props, obs_property_t *p, obs_data
 
 	int input = (int)obs_data_get_int(settings, "input");
 	uint32_t caps = 0;
-	if (v4l2_get_input_caps(dev, input, &caps) < 0)
+	if (v4l2_get_input_caps(dev, input, &caps) < 0) {
+		v4l2_close(dev);
 		return false;
+	}
 	caps &= V4L2_IN_CAP_STD | V4L2_IN_CAP_DV_TIMINGS;
 
 	obs_property_t *resolution = obs_properties_get(props, "resolution");
@@ -772,10 +782,8 @@ static void device_removed(void *vptr, calldata_t *calldata)
 
 #endif
 
-static obs_properties_t *v4l2_properties(void *vptr)
+obs_properties_t *v4l2_input_properties(obs_source_t *source, bool encoded_only)
 {
-	V4L2_DATA(vptr);
-
 	obs_properties_t *props = obs_properties_create();
 
 	obs_property_t *device_list = obs_properties_add_list(props, "device_id", obs_module_text("Device"),
@@ -807,7 +815,12 @@ static obs_properties_t *v4l2_properties(void *vptr)
 	obs_property_list_add_int(color_range_list, obs_module_text("ColorRange.Partial"), VIDEO_RANGE_PARTIAL);
 	obs_property_list_add_int(color_range_list, obs_module_text("ColorRange.Full"), VIDEO_RANGE_FULL);
 
-	obs_properties_add_bool(props, "buffering", obs_module_text("UseBuffering"));
+	if (encoded_only) {
+		obs_properties_add_text(props, "vaapi_render_node", obs_module_text("VAAPIRenderNode"), OBS_TEXT_DEFAULT);
+		obs_properties_add_bool(props, "keep_active", obs_module_text("KeepActiveWhenHidden"));
+	} else {
+		obs_properties_add_bool(props, "buffering", obs_module_text("UseBuffering"));
+	}
 
 	obs_properties_add_bool(props, "auto_reset", obs_module_text("AutoresetOnTimeout"));
 
@@ -817,8 +830,10 @@ static obs_properties_t *v4l2_properties(void *vptr)
 	obs_properties_t *ctrl_props = obs_properties_create();
 	obs_properties_add_group(props, "controls", obs_module_text("CameraCtrls"), OBS_GROUP_NORMAL, ctrl_props);
 
-	obs_data_t *settings = obs_source_get_settings(data->source);
-	v4l2_device_list(device_list, settings);
+	obs_data_t *settings = source ? obs_source_get_settings(source) : obs_data_create();
+	if (!source)
+		v4l2_defaults(settings);
+	v4l2_device_list(device_list, settings, encoded_only);
 	obs_data_release(settings);
 
 	obs_property_set_modified_callback(device_list, device_selected);
@@ -827,6 +842,12 @@ static obs_properties_t *v4l2_properties(void *vptr)
 	obs_property_set_modified_callback(resolution_list, resolution_selected);
 
 	return props;
+}
+
+static obs_properties_t *v4l2_properties(void *vptr)
+{
+	V4L2_DATA(vptr);
+	return v4l2_input_properties(data ? data->source : NULL, false);
 }
 
 static void v4l2_terminate(struct v4l2_data *data)

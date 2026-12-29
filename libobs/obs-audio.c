@@ -87,8 +87,8 @@ static inline size_t convert_time_to_frames(size_t sample_rate, uint64_t t)
 	return (size_t)util_mul_div64(t, sample_rate, 1000000000ULL);
 }
 
-static inline void mix_audio(struct audio_output_data *mixes, obs_source_t *source, size_t channels, size_t sample_rate,
-			     struct ts_info *ts)
+static inline void mix_audio(struct audio_output_data *mixes, uint32_t mixers, obs_source_t *source, size_t channels,
+			     size_t sample_rate, struct ts_info *ts)
 {
 	size_t total_floats = AUDIO_OUTPUT_FRAMES;
 	size_t start_point = 0;
@@ -105,6 +105,9 @@ static inline void mix_audio(struct audio_output_data *mixes, obs_source_t *sour
 	}
 
 	for (size_t mix_idx = 0; mix_idx < MAX_AUDIO_MIXES; mix_idx++) {
+		if (!(mixers & (1u << mix_idx)))
+			continue;
+
 		for (size_t ch = 0; ch < channels; ch++) {
 			register float *mix = mixes[mix_idx].data[ch];
 			register float *aud = source->audio_output_buf[mix_idx][ch];
@@ -525,18 +528,20 @@ static inline bool should_silence_monitored_source(obs_source_t *source, struct 
 	return false;
 }
 
-static inline void clear_audio_output_buf(obs_source_t *source, struct obs_core_audio *audio)
+static inline void clear_audio_output_buf(obs_source_t *source, struct obs_core_audio *audio, uint32_t mixers,
+					  size_t channels)
 {
 	if (!audio->monitoring_duplicating_source)
 		return;
 
-	uint32_t aoc_mixers = audio->monitoring_duplicating_source->audio_mixers;
-	uint32_t source_mixers = source->audio_mixers;
+	uint32_t active = audio->monitoring_duplicating_source->audio_mixers & source->audio_mixers & mixers;
+	if (!active)
+		return;
 
 	for (size_t mix = 0; mix < MAX_AUDIO_MIXES; mix++) {
-		uint32_t mix_and_val = (1 << mix);
-		if ((aoc_mixers & mix_and_val) && (source_mixers & mix_and_val)) {
-			for (size_t ch = 0; ch < MAX_AUDIO_CHANNELS; ch++) {
+		uint32_t mix_and_val = (1u << mix);
+		if (active & mix_and_val) {
+			for (size_t ch = 0; ch < channels; ch++) {
 				float *buf = source->audio_output_buf[mix][ch];
 				if (buf)
 					memset(buf, 0, AUDIO_OUTPUT_FRAMES * sizeof(float));
@@ -632,7 +637,7 @@ bool audio_callback(void *param, uint64_t start_ts_in, uint64_t end_ts_in, uint6
 		obs_source_t *source = audio->render_order.array[i];
 		obs_source_audio_render(source, mixers, channels, sample_rate, audio_size);
 		if (should_silence_monitored_source(source, audio))
-			clear_audio_output_buf(source, audio);
+			clear_audio_output_buf(source, audio, mixers, channels);
 
 		/* if a source has gone backward in time and we can no
 		 * longer buffer, drop some or all of its audio */
@@ -679,7 +684,7 @@ bool audio_callback(void *param, uint64_t start_ts_in, uint64_t end_ts_in, uint6
 
 	/* ------------------------------------------------ */
 	/* mix audio */
-	if (!audio->buffering_wait_ticks) {
+	if (!audio->buffering_wait_ticks && mixers) {
 		for (size_t i = 0; i < audio->root_nodes.num; i++) {
 			obs_source_t *source = audio->root_nodes.array[i];
 
@@ -689,7 +694,7 @@ bool audio_callback(void *param, uint64_t start_ts_in, uint64_t end_ts_in, uint6
 			pthread_mutex_lock(&source->audio_buf_mutex);
 
 			if (source->audio_output_buf[0][0] && source->audio_ts)
-				mix_audio(mixes, source, channels, sample_rate, &ts);
+				mix_audio(mixes, mixers, source, channels, sample_rate, &ts);
 
 			pthread_mutex_unlock(&source->audio_buf_mutex);
 		}

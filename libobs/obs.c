@@ -48,48 +48,46 @@ static inline void calc_gpu_conversion_sizes(struct obs_core_video_mix *video)
 	const struct video_output_info *info = video_output_get_info(video->video);
 
 	video->conversion_needed = false;
-	video->conversion_techs[0] = NULL;
-	video->conversion_techs[1] = NULL;
-	video->conversion_techs[2] = NULL;
+	const char *tech_names[NUM_CHANNELS] = {0};
 	video->conversion_width_i = 0.f;
 	video->conversion_height_i = 0.f;
 
 	switch (info->format) {
 	case VIDEO_FORMAT_I420:
 		video->conversion_needed = true;
-		video->conversion_techs[0] = "Planar_Y";
-		video->conversion_techs[1] = "Planar_U_Left";
-		video->conversion_techs[2] = "Planar_V_Left";
+		tech_names[0] = "Planar_Y";
+		tech_names[1] = "Planar_U_Left";
+		tech_names[2] = "Planar_V_Left";
 		video->conversion_width_i = 1.f / (float)info->width;
 		break;
 	case VIDEO_FORMAT_NV12:
 		video->conversion_needed = true;
-		video->conversion_techs[0] = "NV12_Y";
-		video->conversion_techs[1] = "NV12_UV";
+		tech_names[0] = "NV12_Y";
+		tech_names[1] = "NV12_UV";
 		video->conversion_width_i = 1.f / (float)info->width;
 		break;
 	case VIDEO_FORMAT_I444:
 		video->conversion_needed = true;
-		video->conversion_techs[0] = "Planar_Y";
-		video->conversion_techs[1] = "Planar_U";
-		video->conversion_techs[2] = "Planar_V";
+		tech_names[0] = "Planar_Y";
+		tech_names[1] = "Planar_U";
+		tech_names[2] = "Planar_V";
 		break;
 	case VIDEO_FORMAT_I010:
 		video->conversion_needed = true;
 		video->conversion_width_i = 1.f / (float)info->width;
 		video->conversion_height_i = 1.f / (float)info->height;
 		if (info->colorspace == VIDEO_CS_2100_PQ) {
-			video->conversion_techs[0] = "I010_PQ_Y";
-			video->conversion_techs[1] = "I010_PQ_U";
-			video->conversion_techs[2] = "I010_PQ_V";
+			tech_names[0] = "I010_PQ_Y";
+			tech_names[1] = "I010_PQ_U";
+			tech_names[2] = "I010_PQ_V";
 		} else if (info->colorspace == VIDEO_CS_2100_HLG) {
-			video->conversion_techs[0] = "I010_HLG_Y";
-			video->conversion_techs[1] = "I010_HLG_U";
-			video->conversion_techs[2] = "I010_HLG_V";
+			tech_names[0] = "I010_HLG_Y";
+			tech_names[1] = "I010_HLG_U";
+			tech_names[2] = "I010_HLG_V";
 		} else {
-			video->conversion_techs[0] = "I010_SRGB_Y";
-			video->conversion_techs[1] = "I010_SRGB_U";
-			video->conversion_techs[2] = "I010_SRGB_V";
+			tech_names[0] = "I010_SRGB_Y";
+			tech_names[1] = "I010_SRGB_U";
+			tech_names[2] = "I010_SRGB_V";
 		}
 		break;
 	case VIDEO_FORMAT_P010:
@@ -97,14 +95,14 @@ static inline void calc_gpu_conversion_sizes(struct obs_core_video_mix *video)
 		video->conversion_width_i = 1.f / (float)info->width;
 		video->conversion_height_i = 1.f / (float)info->height;
 		if (info->colorspace == VIDEO_CS_2100_PQ) {
-			video->conversion_techs[0] = "P010_PQ_Y";
-			video->conversion_techs[1] = "P010_PQ_UV";
+			tech_names[0] = "P010_PQ_Y";
+			tech_names[1] = "P010_PQ_UV";
 		} else if (info->colorspace == VIDEO_CS_2100_HLG) {
-			video->conversion_techs[0] = "P010_HLG_Y";
-			video->conversion_techs[1] = "P010_HLG_UV";
+			tech_names[0] = "P010_HLG_Y";
+			tech_names[1] = "P010_HLG_UV";
 		} else {
-			video->conversion_techs[0] = "P010_SRGB_Y";
-			video->conversion_techs[1] = "P010_SRGB_UV";
+			tech_names[0] = "P010_SRGB_Y";
+			tech_names[1] = "P010_SRGB_UV";
 		}
 		break;
 	case VIDEO_FORMAT_P216:
@@ -112,14 +110,14 @@ static inline void calc_gpu_conversion_sizes(struct obs_core_video_mix *video)
 		video->conversion_width_i = 1.f / (float)info->width;
 		video->conversion_height_i = 1.f / (float)info->height;
 		if (info->colorspace == VIDEO_CS_2100_PQ) {
-			video->conversion_techs[0] = "P216_PQ_Y";
-			video->conversion_techs[1] = "P216_PQ_UV";
+			tech_names[0] = "P216_PQ_Y";
+			tech_names[1] = "P216_PQ_UV";
 		} else if (info->colorspace == VIDEO_CS_2100_HLG) {
-			video->conversion_techs[0] = "P216_HLG_Y";
-			video->conversion_techs[1] = "P216_HLG_UV";
+			tech_names[0] = "P216_HLG_Y";
+			tech_names[1] = "P216_HLG_UV";
 		} else {
-			video->conversion_techs[0] = "P216_SRGB_Y";
-			video->conversion_techs[1] = "P216_SRGB_UV";
+			tech_names[0] = "P216_SRGB_Y";
+			tech_names[1] = "P216_SRGB_UV";
 		}
 		break;
 	case VIDEO_FORMAT_P416:
@@ -127,18 +125,23 @@ static inline void calc_gpu_conversion_sizes(struct obs_core_video_mix *video)
 		video->conversion_width_i = 1.f / (float)info->width;
 		video->conversion_height_i = 1.f / (float)info->height;
 		if (info->colorspace == VIDEO_CS_2100_PQ) {
-			video->conversion_techs[0] = "P416_PQ_Y";
-			video->conversion_techs[1] = "P416_PQ_UV";
+			tech_names[0] = "P416_PQ_Y";
+			tech_names[1] = "P416_PQ_UV";
 		} else if (info->colorspace == VIDEO_CS_2100_HLG) {
-			video->conversion_techs[0] = "P416_HLG_Y";
-			video->conversion_techs[1] = "P416_HLG_UV";
+			tech_names[0] = "P416_HLG_Y";
+			tech_names[1] = "P416_HLG_UV";
 		} else {
-			video->conversion_techs[0] = "P416_SRGB_Y";
-			video->conversion_techs[1] = "P416_SRGB_UV";
+			tech_names[0] = "P416_SRGB_Y";
+			tech_names[1] = "P416_SRGB_UV";
 		}
 		break;
 	default:
 		break;
+	}
+
+	for (size_t i = 0; i < NUM_CHANNELS; i++) {
+		const char *name = tech_names[i];
+		video->conversion_techs[i] = name ? gs_effect_get_technique(obs->video.conversion_effect, name) : NULL;
 	}
 }
 
@@ -476,6 +479,35 @@ gs_effect_t *obs_load_effect(gs_effect_t **effect, const char *file)
 
 static const char *shader_comp_name = "shader compilation";
 static const char *obs_init_graphics_name = "obs_init_graphics";
+static void init_conversion_effect_params(struct obs_core_video *video)
+{
+	gs_effect_t *effect = video->conversion_effect;
+	struct obs_conversion_effect *params = &video->conversion;
+
+	params->image[0] = gs_effect_get_param_by_name(effect, "image");
+	params->image[1] = gs_effect_get_param_by_name(effect, "image1");
+	params->image[2] = gs_effect_get_param_by_name(effect, "image2");
+	params->image[3] = gs_effect_get_param_by_name(effect, "image3");
+	params->width = gs_effect_get_param_by_name(effect, "width");
+	params->height = gs_effect_get_param_by_name(effect, "height");
+	params->width_d2 = gs_effect_get_param_by_name(effect, "width_d2");
+	params->height_d2 = gs_effect_get_param_by_name(effect, "height_d2");
+	params->width_x2_i = gs_effect_get_param_by_name(effect, "width_x2_i");
+	params->height_x2_i = gs_effect_get_param_by_name(effect, "height_x2_i");
+	params->maximum_over_sdr_white_nits = gs_effect_get_param_by_name(effect, "maximum_over_sdr_white_nits");
+	params->hlg_exponent = gs_effect_get_param_by_name(effect, "hlg_exponent");
+	params->hdr_lw = gs_effect_get_param_by_name(effect, "hdr_lw");
+	params->hdr_lmax = gs_effect_get_param_by_name(effect, "hdr_lmax");
+	params->color_vec0 = gs_effect_get_param_by_name(effect, "color_vec0");
+	params->color_vec1 = gs_effect_get_param_by_name(effect, "color_vec1");
+	params->color_vec2 = gs_effect_get_param_by_name(effect, "color_vec2");
+	params->color_range_min = gs_effect_get_param_by_name(effect, "color_range_min");
+	params->color_range_max = gs_effect_get_param_by_name(effect, "color_range_max");
+	params->width_i = gs_effect_get_param_by_name(effect, "width_i");
+	params->height_i = gs_effect_get_param_by_name(effect, "height_i");
+	params->sdr_white_nits_over_maximum = gs_effect_get_param_by_name(effect, "sdr_white_nits_over_maximum");
+}
+
 static int obs_init_graphics(struct obs_video_info *ovi)
 {
 	struct obs_core_video *video = &obs->video;
@@ -529,6 +561,8 @@ static int obs_init_graphics(struct obs_video_info *ovi)
 	filename = obs_find_data_file("format_conversion.effect");
 	video->conversion_effect = gs_effect_create_from_file(filename, NULL);
 	bfree(filename);
+	if (video->conversion_effect)
+		init_conversion_effect_params(video);
 
 	filename = obs_find_data_file("bicubic_scale.effect");
 	video->bicubic_effect = gs_effect_create_from_file(filename, NULL);
@@ -872,6 +906,8 @@ static void obs_free_graphics(void)
 		gs_effect_destroy(video->opaque_effect);
 		gs_effect_destroy(video->solid_effect);
 		gs_effect_destroy(video->conversion_effect);
+		video->conversion_effect = NULL;
+		memset(&video->conversion, 0, sizeof(video->conversion));
 		gs_effect_destroy(video->bicubic_effect);
 		gs_effect_destroy(video->repeat_effect);
 		gs_effect_destroy(video->lanczos_effect);

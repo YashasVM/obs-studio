@@ -57,8 +57,41 @@ void OBSBasicPreview::Init()
 
 	obs_enter_graphics();
 	stripedLineEffect = gs_effect_create_from_file(effect_path.c_str(), nullptr);
+	if (stripedLineEffect) {
+		stripedLineColorParam = gs_effect_get_param_by_name(stripedLineEffect, "color");
+		stripedLineSizeParam = gs_effect_get_param_by_name(stripedLineEffect, "size");
+		stripedLineCountInvParam = gs_effect_get_param_by_name(stripedLineEffect, "count_inv");
+	}
 	solidEffect = obs_get_base_effect(OBS_EFFECT_SOLID);
+	if (solidEffect) {
+		solidColorParam = gs_effect_get_param_by_name(solidEffect, "color");
+		solidTech = gs_effect_get_technique(solidEffect, "Solid");
+	}
+	repeatEffect = obs_get_base_effect(OBS_EFFECT_REPEAT);
+	if (repeatEffect) {
+		repeatImageParam = gs_effect_get_param_by_name(repeatEffect, "image");
+		repeatScaleParam = gs_effect_get_param_by_name(repeatEffect, "scale");
+	}
 	obs_leave_graphics();
+
+	UpdateAccessibilityColors();
+}
+
+void OBSBasicPreview::UpdateAccessibilityColors()
+{
+	OBSBasic *main = OBSBasic::Get();
+	if (!main) {
+		return;
+	}
+
+	QColor sel = main->GetSelectionColor();
+	QColor crop = main->GetCropColor();
+	QColor hover = main->GetHoverColor();
+
+	std::lock_guard<std::mutex> lock(selectMutex);
+	vec4_set(&selectionColor, sel.redF(), sel.greenF(), sel.blueF(), 1.0f);
+	vec4_set(&cropColor, crop.redF(), crop.greenF(), crop.blueF(), 1.0f);
+	vec4_set(&hoverColor, hover.redF(), hover.greenF(), hover.blueF(), 1.0f);
 }
 
 vec2 OBSBasicPreview::GetMouseEventPos(QMouseEvent *event)
@@ -1952,11 +1985,12 @@ void OBSBasicPreview::DrawStripedLine(float x1, float y1, float x2, float y2, fl
 		vec2_set(&count_inv, 0.0f, f_stripes_inv);
 	}
 
-	gs_eparam_t *size_param = gs_effect_get_param_by_name(stripedLineEffect, "size");
-	gs_eparam_t *count_inv_param = gs_effect_get_param_by_name(stripedLineEffect, "count_inv");
+	if (!stripedLineEffect || !stripedLineSizeParam || !stripedLineCountInvParam) {
+		return;
+	}
 
-	gs_effect_set_vec2(size_param, &size);
-	gs_effect_set_vec2(count_inv_param, &count_inv);
+	gs_effect_set_vec2(stripedLineSizeParam, &size);
+	gs_effect_set_vec2(stripedLineCountInvParam, &count_inv);
 
 	gs_matrix_push();
 	gs_matrix_translate3f(x1, y1, 0.0f);
@@ -2028,7 +2062,7 @@ bool OBSBasicPreview::DrawSelectedOverflow(obs_scene_t *, obs_sceneitem_t *item,
 		return CloseFloat(pos.x, b.x) && CloseFloat(pos.y, b.y);
 	});
 
-	if (!visible) {
+	if (!visible || !prev->solidEffect || !prev->solidTech || !prev->solidColorParam) {
 		return true;
 	}
 
@@ -2037,26 +2071,23 @@ bool OBSBasicPreview::DrawSelectedOverflow(obs_scene_t *, obs_sceneitem_t *item,
 	obs_transform_info info;
 	obs_sceneitem_get_info2(item, &info);
 
-	gs_effect_t *solid = obs_get_base_effect(OBS_EFFECT_REPEAT);
-	gs_eparam_t *image = gs_effect_get_param_by_name(solid, "image");
-	gs_eparam_t *scale = gs_effect_get_param_by_name(solid, "scale");
+	if (!prev->repeatEffect || !prev->repeatImageParam || !prev->repeatScaleParam) {
+		return true;
+	}
 
 	vec2 s;
 	vec2_set(&s, boxTransform.x.x / 96, boxTransform.y.y / 96);
 
-	gs_effect_set_vec2(scale, &s);
-	gs_effect_set_texture_srgb(image, prev->overflow);
+	gs_effect_set_vec2(prev->repeatScaleParam, &s);
+	gs_effect_set_texture_srgb(prev->repeatImageParam, prev->overflow);
 
 	gs_matrix_push();
 	gs_matrix_mul(&boxTransform);
 
-	obs_sceneitem_crop crop;
-	obs_sceneitem_get_crop(item, &crop);
-
 	const bool currentFramebufferSrgbState = gs_framebuffer_srgb_enabled();
 	gs_enable_framebuffer_srgb(true);
 
-	while (gs_effect_loop(solid, "Draw")) {
+	while (gs_effect_loop(prev->repeatEffect, "Draw")) {
 		gs_draw_sprite(prev->overflow, 0, 1, 1);
 	}
 
@@ -2070,6 +2101,18 @@ bool OBSBasicPreview::DrawSelectedOverflow(obs_scene_t *, obs_sceneitem_t *item,
 
 bool OBSBasicPreview::DrawSelectedItem(obs_scene_t *, obs_sceneitem_t *item, void *param)
 {
+	OBSBasicPreview *prev = static_cast<OBSBasicPreview *>(param);
+	bool selected = obs_sceneitem_selected(item);
+
+	if (prev->renderCollectSingleSelected && prev->renderGroupDepth == 0 && selected) {
+		prev->renderSelectedCount++;
+		if (prev->renderSelectedCount == 1) {
+			prev->renderSingleSelectedItem = item;
+		} else {
+			prev->renderSingleSelectedItem = nullptr;
+		}
+	}
+
 	if (obs_sceneitem_locked(item)) {
 		return true;
 	}
@@ -2077,8 +2120,6 @@ bool OBSBasicPreview::DrawSelectedItem(obs_scene_t *, obs_sceneitem_t *item, voi
 	if (!SceneItemHasVideo(item)) {
 		return true;
 	}
-
-	OBSBasicPreview *prev = static_cast<OBSBasicPreview *>(param);
 
 	if (obs_sceneitem_is_group(item)) {
 		matrix4 mat;
@@ -2090,7 +2131,9 @@ bool OBSBasicPreview::DrawSelectedItem(obs_scene_t *, obs_sceneitem_t *item, voi
 
 		gs_matrix_push();
 		gs_matrix_mul(&mat);
+		prev->renderGroupDepth++;
 		obs_sceneitem_group_enum_items(item, DrawSelectedItem, prev);
+		prev->renderGroupDepth--;
 		gs_matrix_pop();
 
 		prev->groupRot = 0.0f;
@@ -2101,17 +2144,12 @@ bool OBSBasicPreview::DrawSelectedItem(obs_scene_t *, obs_sceneitem_t *item, voi
 	float pixelRatio = main->GetDevicePixelRatio();
 
 	bool hovered = false;
-	{
-		std::lock_guard<std::mutex> lock(prev->selectMutex);
-		for (size_t i = 0; i < prev->hoveredPreviewItems.size(); i++) {
-			if (prev->hoveredPreviewItems[i] == item) {
-				hovered = true;
-				break;
-			}
+	for (size_t i = 0; i < prev->renderHoveredItems.size(); i++) {
+		if (prev->renderHoveredItems[i] == item) {
+			hovered = true;
+			break;
 		}
 	}
-
-	bool selected = obs_sceneitem_selected(item);
 
 	if (!selected && !hovered) {
 		return true;
@@ -2129,19 +2167,9 @@ bool OBSBasicPreview::DrawSelectedItem(obs_scene_t *, obs_sceneitem_t *item, voi
 		{{{1.f, 1.f, 0.f}}},
 	};
 
-	main->GetCameraIcon();
-
-	QColor selColor = main->GetSelectionColor();
-	QColor cropColor = main->GetCropColor();
-	QColor hoverColor = main->GetHoverColor();
-
-	vec4 red;
-	vec4 green;
-	vec4 blue;
-
-	vec4_set(&red, selColor.redF(), selColor.greenF(), selColor.blueF(), 1.0f);
-	vec4_set(&green, cropColor.redF(), cropColor.greenF(), cropColor.blueF(), 1.0f);
-	vec4_set(&blue, hoverColor.redF(), hoverColor.greenF(), hoverColor.blueF(), 1.0f);
+	const vec4 &red = prev->renderSelectionColor;
+	const vec4 &green = prev->renderCropColor;
+	const vec4 &blue = prev->renderHoverColor;
 
 	bool visible = std::all_of(std::begin(bounds), std::end(bounds), [&](const vec3 &b) {
 		vec3 pos;
@@ -2150,7 +2178,7 @@ bool OBSBasicPreview::DrawSelectedItem(obs_scene_t *, obs_sceneitem_t *item, voi
 		return CloseFloat(pos.x, b.x) && CloseFloat(pos.y, b.y);
 	});
 
-	if (!visible) {
+	if (!visible || !prev->solidEffect || !prev->solidTech || !prev->solidColorParam) {
 		return true;
 	}
 
@@ -2173,23 +2201,20 @@ bool OBSBasicPreview::DrawSelectedItem(obs_scene_t *, obs_sceneitem_t *item, voi
 	obs_sceneitem_get_crop(item, &crop);
 
 	if (info.bounds_type == OBS_BOUNDS_NONE && crop_enabled(&crop)) {
-#define DRAW_SIDE(side, x1, y1, x2, y2)                                                                \
-	if (hovered && !selected) {                                                                    \
-		gs_eparam_t *colParam = gs_effect_get_param_by_name(prev->solidEffect, "color");       \
-		gs_effect_set_vec4(colParam, &blue);                                                   \
-		while (gs_effect_loop(prev->solidEffect, "Solid")) {                                   \
-			DrawLine(x1, y1, x2, y2, HANDLE_RADIUS *pixelRatio / 2, boxScale);             \
-		}                                                                                      \
-	} else if (crop.side > 0) {                                                                    \
-		gs_eparam_t *colParam = gs_effect_get_param_by_name(prev->stripedLineEffect, "color"); \
-		gs_effect_set_vec4(colParam, &green);                                                  \
-		prev->DrawStripedLine(x1, y1, x2, y2, HANDLE_RADIUS *pixelRatio / 2, boxScale);        \
-	} else {                                                                                       \
-		gs_eparam_t *colParam = gs_effect_get_param_by_name(prev->solidEffect, "color");       \
-		gs_effect_set_vec4(colParam, &red);                                                    \
-		while (gs_effect_loop(prev->solidEffect, "Solid")) {                                   \
-			DrawLine(x1, y1, x2, y2, HANDLE_RADIUS *pixelRatio / 2, boxScale);             \
-		}                                                                                      \
+#define DRAW_SIDE(side, x1, y1, x2, y2)                                                                     \
+	if (hovered && !selected) {                                                                         \
+		gs_effect_set_vec4(prev->solidColorParam, &blue);                                           \
+		while (gs_effect_loop(prev->solidEffect, "Solid")) {                                        \
+			DrawLine(x1, y1, x2, y2, HANDLE_RADIUS *pixelRatio / 2, boxScale);                  \
+		}                                                                                           \
+	} else if (crop.side > 0 && prev->stripedLineColorParam) {                                           \
+		gs_effect_set_vec4(prev->stripedLineColorParam, &green);                                    \
+		prev->DrawStripedLine(x1, y1, x2, y2, HANDLE_RADIUS *pixelRatio / 2, boxScale);             \
+	} else {                                                                                            \
+		gs_effect_set_vec4(prev->solidColorParam, &red);                                            \
+		while (gs_effect_loop(prev->solidEffect, "Solid")) {                                        \
+			DrawLine(x1, y1, x2, y2, HANDLE_RADIUS *pixelRatio / 2, boxScale);                  \
+		}                                                                                           \
 	}
 
 		DRAW_SIDE(left, 0.0f, 0.0f, 0.0f, 1.0f);
@@ -2199,29 +2224,24 @@ bool OBSBasicPreview::DrawSelectedItem(obs_scene_t *, obs_sceneitem_t *item, voi
 #undef DRAW_SIDE
 	} else {
 		if (!selected) {
-			gs_eparam_t *colParam = gs_effect_get_param_by_name(prev->solidEffect, "color");
-			gs_effect_set_vec4(colParam, &blue);
+			gs_effect_set_vec4(prev->solidColorParam, &blue);
 			while (gs_effect_loop(prev->solidEffect, "Solid")) {
 				DrawRect(HANDLE_RADIUS * pixelRatio / 2, boxScale);
 			}
 		} else {
-			gs_eparam_t *colParam = gs_effect_get_param_by_name(prev->solidEffect, "color");
-			gs_effect_set_vec4(colParam, &red);
+			gs_effect_set_vec4(prev->solidColorParam, &red);
 			while (gs_effect_loop(prev->solidEffect, "Solid")) {
 				DrawRect(HANDLE_RADIUS * pixelRatio / 2, boxScale);
 			}
 		}
 	}
 
-	gs_eparam_t *colParam = gs_effect_get_param_by_name(prev->solidEffect, "color");
-
-	gs_technique_t *tech = gs_effect_get_technique(prev->solidEffect, "Solid");
-	gs_technique_begin(tech);
-	gs_technique_begin_pass(tech, 0);
+	gs_technique_begin(prev->solidTech);
+	gs_technique_begin_pass(prev->solidTech, 0);
 
 	gs_load_vertexbuffer(main->box);
 	gs_load_indexbuffer(nullptr);
-	gs_effect_set_vec4(colParam, &red);
+	gs_effect_set_vec4(prev->solidColorParam, &red);
 
 	if (selected) {
 		DrawSquareAtPos(0.0f, 0.0f, pixelRatio);
@@ -2253,8 +2273,8 @@ bool OBSBasicPreview::DrawSelectedItem(obs_scene_t *, obs_sceneitem_t *item, voi
 
 	gs_matrix_pop();
 
-	gs_technique_end_pass(tech);
-	gs_technique_end(tech);
+	gs_technique_end_pass(prev->solidTech);
+	gs_technique_end(prev->solidTech);
 
 	GS_DEBUG_MARKER_END();
 
@@ -2321,16 +2341,17 @@ void OBSBasicPreview::DrawSnapGuides()
 	transform.x.x = viewport.x;
 	transform.y.y = viewport.y;
 
-	gs_effect_t *solid = obs_get_base_effect(OBS_EFFECT_SOLID);
-	gs_technique_t *tech = gs_effect_get_technique(solid, "Solid");
+	if (!solidTech || !solidColorParam) {
+		return;
+	}
 
 	vec4 snapColor;
 	vec4_set(&snapColor, 0.0f, 1.0f, 1.0f, 0.8f);
 
-	gs_effect_set_vec4(gs_effect_get_param_by_name(solid, "color"), &snapColor);
+	gs_effect_set_vec4(solidColorParam, &snapColor);
 
-	gs_technique_begin(tech);
-	gs_technique_begin_pass(tech, 0);
+	gs_technique_begin(solidTech);
+	gs_technique_begin_pass(solidTech, 0);
 
 	gs_matrix_push();
 	gs_matrix_mul(&transform);
@@ -2351,8 +2372,8 @@ void OBSBasicPreview::DrawSnapGuides()
 
 	gs_load_vertexbuffer(nullptr);
 
-	gs_technique_end_pass(tech);
-	gs_technique_end(tech);
+	gs_technique_end_pass(solidTech);
+	gs_technique_end(solidTech);
 }
 
 void OBSBasicPreview::DrawOverflow()
@@ -2389,13 +2410,26 @@ void OBSBasicPreview::DrawOverflow()
 	GS_DEBUG_MARKER_END();
 }
 
-void OBSBasicPreview::DrawSceneEditing()
+void OBSBasicPreview::DrawSceneEditing(bool collectSingleSelected)
 {
+	renderSelectedCount = 0;
+	renderSingleSelectedItem = nullptr;
+	renderGroupDepth = 0;
+	renderCollectSingleSelected = collectSingleSelected;
+
 	if (locked) {
 		return;
 	}
 
 	GS_DEBUG_MARKER_BEGIN(GS_DEBUG_COLOR_DEFAULT, "DrawSceneEditing");
+
+	{
+		std::lock_guard<std::mutex> lock(selectMutex);
+		renderHoveredItems = hoveredPreviewItems;
+		renderSelectionColor = selectionColor;
+		renderCropColor = cropColor;
+		renderHoverColor = hoverColor;
+	}
 
 	OBSBasic *main = OBSBasic::Get();
 
@@ -2562,23 +2596,19 @@ static void DrawLabel(OBSSource source, vec3 &pos, vec3 &viewport)
 	gs_matrix_pop();
 }
 
-static void DrawSpacingLine(vec3 &start, vec3 &end, vec3 &viewport, float pixelRatio)
+static void DrawSpacingLine(vec3 &start, vec3 &end, vec3 &viewport, float pixelRatio, gs_technique_t *tech,
+			    gs_eparam_t *colorParam, const vec4 &color)
 {
-	OBSBasic *main = OBSBasic::Get();
+	if (!tech || !colorParam) {
+		return;
+	}
 
 	matrix4 transform;
 	matrix4_identity(&transform);
 	transform.x.x = viewport.x;
 	transform.y.y = viewport.y;
 
-	gs_effect_t *solid = obs_get_base_effect(OBS_EFFECT_SOLID);
-	gs_technique_t *tech = gs_effect_get_technique(solid, "Solid");
-
-	QColor selColor = main->GetSelectionColor();
-	vec4 color;
-	vec4_set(&color, selColor.redF(), selColor.greenF(), selColor.blueF(), 1.0f);
-
-	gs_effect_set_vec4(gs_effect_get_param_by_name(solid, "color"), &color);
+	gs_effect_set_vec4(colorParam, &color);
 
 	gs_technique_begin(tech);
 	gs_technique_begin_pass(tech, 0);
@@ -2599,7 +2629,8 @@ static void DrawSpacingLine(vec3 &start, vec3 &end, vec3 &viewport, float pixelR
 	gs_technique_end(tech);
 }
 
-static void RenderSpacingHelper(int sourceIndex, vec3 &start, vec3 &end, vec3 &viewport, float pixelRatio)
+static void RenderSpacingHelper(int sourceIndex, vec3 &start, vec3 &end, vec3 &viewport, float pixelRatio,
+				gs_technique_t *tech, gs_eparam_t *colorParam, const vec4 &color)
 {
 	bool horizontal = (sourceIndex == 2 || sourceIndex == 3);
 
@@ -2647,33 +2678,23 @@ static void RenderSpacingHelper(int sourceIndex, vec3 &start, vec3 &end, vec3 &v
 		labelPos.x += labelMargin.x;
 	}
 
-	DrawSpacingLine(start, end, viewport, pixelRatio);
+	DrawSpacingLine(start, end, viewport, pixelRatio, tech, colorParam, color);
 	SetLabelText(sourceIndex, (int)px);
 	DrawLabel(source, labelPos, viewport);
 }
 
 void OBSBasicPreview::DrawSpacingHelpers()
 {
-	if (locked) {
+	OBSSceneItem item = std::move(renderSingleSelectedItem);
+	size_t selectedCount = renderSelectedCount;
+	renderSelectedCount = 0;
+
+	if (locked || selectedCount != 1 || !item) {
 		return;
 	}
 
 	OBSBasic *main = OBSBasic::Get();
-
-	vec2 s;
-	SceneFindBoxData data(s, s);
-
 	OBSScene scene = main->GetCurrentScene();
-	obs_scene_enum_items(scene, FindSelected, &data);
-
-	if (data.sceneItems.size() != 1) {
-		return;
-	}
-
-	OBSSceneItem item = data.sceneItems[0];
-	if (!item) {
-		return;
-	}
 
 	if (obs_sceneitem_locked(item)) {
 		return;
@@ -2813,19 +2834,19 @@ void OBSBasicPreview::DrawSpacingHelpers()
 
 	vec3_set(&start, top.x, 0.0f, 1.0f);
 	vec3_set(&end, top.x, top.y, 1.0f);
-	RenderSpacingHelper(0, start, end, viewport, pixelRatio);
+	RenderSpacingHelper(0, start, end, viewport, pixelRatio, solidTech, solidColorParam, renderSelectionColor);
 
 	vec3_set(&start, bottom.x, 1.0f - bottom.y, 1.0f);
 	vec3_set(&end, bottom.x, 1.0f, 1.0f);
-	RenderSpacingHelper(1, start, end, viewport, pixelRatio);
+	RenderSpacingHelper(1, start, end, viewport, pixelRatio, solidTech, solidColorParam, renderSelectionColor);
 
 	vec3_set(&start, 0.0f, left.y, 1.0f);
 	vec3_set(&end, left.x, left.y, 1.0f);
-	RenderSpacingHelper(2, start, end, viewport, pixelRatio);
+	RenderSpacingHelper(2, start, end, viewport, pixelRatio, solidTech, solidColorParam, renderSelectionColor);
 
 	vec3_set(&start, 1.0f - right.x, right.y, 1.0f);
 	vec3_set(&end, 1.0f, right.y, 1.0f);
-	RenderSpacingHelper(3, start, end, viewport, pixelRatio);
+	RenderSpacingHelper(3, start, end, viewport, pixelRatio, solidTech, solidColorParam, renderSelectionColor);
 }
 
 void OBSBasicPreview::ClampScrollingOffsets()

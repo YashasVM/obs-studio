@@ -98,6 +98,13 @@ static inline void render_displays(void)
 	if (!obs->data.valid)
 		return;
 
+	/* Check for a preview without taking the graphics lock on headless runs. */
+	pthread_mutex_lock(&obs->data.displays_mutex);
+	const bool has_displays = obs->data.first_display != NULL;
+	pthread_mutex_unlock(&obs->data.displays_mutex);
+	if (!has_displays)
+		return;
+
 	gs_enter_context(obs->video.graphics);
 
 	/* render extra displays/swaps */
@@ -321,10 +328,8 @@ static inline gs_texture_t *render_output_texture(struct obs_core_video_mix *mix
 	return target;
 }
 
-static void render_convert_plane(gs_effect_t *effect, gs_texture_t *target, const char *tech_name)
+static void render_convert_plane(gs_technique_t *tech, gs_texture_t *target)
 {
-	gs_technique_t *tech = gs_effect_get_technique(effect, tech_name);
-
 	const uint32_t width = gs_texture_get_width(target);
 	const uint32_t height = gs_texture_get_height(target);
 
@@ -349,15 +354,7 @@ static void render_convert_texture(struct obs_core_video_mix *video, gs_texture_
 {
 	profile_start(render_convert_texture_name);
 
-	gs_effect_t *effect = obs->video.conversion_effect;
-	gs_eparam_t *color_vec0 = gs_effect_get_param_by_name(effect, "color_vec0");
-	gs_eparam_t *color_vec1 = gs_effect_get_param_by_name(effect, "color_vec1");
-	gs_eparam_t *color_vec2 = gs_effect_get_param_by_name(effect, "color_vec2");
-	gs_eparam_t *image = gs_effect_get_param_by_name(effect, "image");
-	gs_eparam_t *width_i = gs_effect_get_param_by_name(effect, "width_i");
-	gs_eparam_t *height_i = gs_effect_get_param_by_name(effect, "height_i");
-	gs_eparam_t *sdr_white_nits_over_maximum = gs_effect_get_param_by_name(effect, "sdr_white_nits_over_maximum");
-	gs_eparam_t *hdr_lw = gs_effect_get_param_by_name(effect, "hdr_lw");
+	const struct obs_conversion_effect *params = &obs->video.conversion;
 
 	struct vec4 vec0, vec1, vec2;
 	vec4_set(&vec0, video->color_matrix[4], video->color_matrix[5], video->color_matrix[6], video->color_matrix[7]);
@@ -368,33 +365,41 @@ static void render_convert_texture(struct obs_core_video_mix *video, gs_texture_
 	gs_enable_blending(false);
 
 	if (convert_textures[0]) {
-		const float hdr_nominal_peak_level = obs->video.hdr_nominal_peak_level;
-		const float multiplier = obs_get_video_sdr_white_level() / 10000.f;
-		gs_effect_set_texture(image, texture);
-		gs_effect_set_vec4(color_vec0, &vec0);
-		gs_effect_set_float(sdr_white_nits_over_maximum, multiplier);
-		gs_effect_set_float(hdr_lw, hdr_nominal_peak_level);
-		render_convert_plane(effect, convert_textures[0], video->conversion_techs[0]);
+		const bool is_hdr = video->ovi.colorspace == VIDEO_CS_2100_PQ ||
+				    video->ovi.colorspace == VIDEO_CS_2100_HLG;
+		const float hdr_nominal_peak_level = is_hdr ? obs->video.hdr_nominal_peak_level : 0.f;
+		const float multiplier = is_hdr ? obs_get_video_sdr_white_level() / 10000.f : 0.f;
+		gs_effect_set_texture(params->image[0], texture);
+		gs_effect_set_vec4(params->color_vec0, &vec0);
+		if (is_hdr) {
+			gs_effect_set_float(params->sdr_white_nits_over_maximum, multiplier);
+			gs_effect_set_float(params->hdr_lw, hdr_nominal_peak_level);
+		}
+		render_convert_plane(video->conversion_techs[0], convert_textures[0]);
 
 		if (convert_textures[1]) {
-			gs_effect_set_texture(image, texture);
-			gs_effect_set_vec4(color_vec1, &vec1);
+			gs_effect_set_texture(params->image[0], texture);
+			gs_effect_set_vec4(params->color_vec1, &vec1);
 			if (!convert_textures[2])
-				gs_effect_set_vec4(color_vec2, &vec2);
-			gs_effect_set_float(width_i, video->conversion_width_i);
-			gs_effect_set_float(height_i, video->conversion_height_i);
-			gs_effect_set_float(sdr_white_nits_over_maximum, multiplier);
-			gs_effect_set_float(hdr_lw, hdr_nominal_peak_level);
-			render_convert_plane(effect, convert_textures[1], video->conversion_techs[1]);
+				gs_effect_set_vec4(params->color_vec2, &vec2);
+			gs_effect_set_float(params->width_i, video->conversion_width_i);
+			gs_effect_set_float(params->height_i, video->conversion_height_i);
+			if (is_hdr) {
+				gs_effect_set_float(params->sdr_white_nits_over_maximum, multiplier);
+				gs_effect_set_float(params->hdr_lw, hdr_nominal_peak_level);
+			}
+			render_convert_plane(video->conversion_techs[1], convert_textures[1]);
 
 			if (convert_textures[2]) {
-				gs_effect_set_texture(image, texture);
-				gs_effect_set_vec4(color_vec2, &vec2);
-				gs_effect_set_float(width_i, video->conversion_width_i);
-				gs_effect_set_float(height_i, video->conversion_height_i);
-				gs_effect_set_float(sdr_white_nits_over_maximum, multiplier);
-				gs_effect_set_float(hdr_lw, hdr_nominal_peak_level);
-				render_convert_plane(effect, convert_textures[2], video->conversion_techs[2]);
+				gs_effect_set_texture(params->image[0], texture);
+				gs_effect_set_vec4(params->color_vec2, &vec2);
+				gs_effect_set_float(params->width_i, video->conversion_width_i);
+				gs_effect_set_float(params->height_i, video->conversion_height_i);
+				if (is_hdr) {
+					gs_effect_set_float(params->sdr_white_nits_over_maximum, multiplier);
+					gs_effect_set_float(params->hdr_lw, hdr_nominal_peak_level);
+				}
+				render_convert_plane(video->conversion_techs[2], convert_textures[2]);
 			}
 		}
 	}
@@ -1094,6 +1099,11 @@ static inline bool stop_requested(void)
 	return success;
 }
 
+/* Owned by obs_graphics_thread; avoids an eglMakeCurrent enter/leave pair per
+ * frame for gs_begin_frame(), which is a no-op on OpenGL. */
+static THREAD_LOCAL graphics_t *begin_frame_graphics = NULL;
+static THREAD_LOCAL bool need_begin_frame = true;
+
 bool obs_graphics_thread_loop(struct obs_graphics_context *context)
 {
 	uint64_t frame_start = os_gettime_ns();
@@ -1104,9 +1114,18 @@ bool obs_graphics_thread_loop(struct obs_graphics_context *context)
 	profile_start(context->video_thread_name);
 	source_profiler_frame_begin();
 
-	gs_enter_context(obs->video.graphics);
-	gs_begin_frame();
-	gs_leave_context();
+	if (begin_frame_graphics != obs->video.graphics) {
+		gs_enter_context(obs->video.graphics);
+		need_begin_frame = gs_get_device_type() != GS_DEVICE_OPENGL;
+		if (need_begin_frame)
+			gs_begin_frame();
+		gs_leave_context();
+		begin_frame_graphics = obs->video.graphics;
+	} else if (need_begin_frame) {
+		gs_enter_context(obs->video.graphics);
+		gs_begin_frame();
+		gs_leave_context();
+	}
 
 	profile_start(tick_sources_name);
 	context->last_time = tick_sources(obs->video.video_time, context->last_time);
@@ -1166,6 +1185,8 @@ void *obs_graphics_thread(void *param)
 #endif // #ifdef _WIN32
 
 	is_graphics_thread = true;
+	begin_frame_graphics = NULL;
+	need_begin_frame = true;
 
 	const uint64_t interval = obs->video.video_frame_interval_ns;
 

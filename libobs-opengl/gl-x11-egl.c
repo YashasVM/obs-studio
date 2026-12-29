@@ -74,6 +74,10 @@ struct gl_windowinfo {
 	 */
 	xcb_window_t window;
 	EGLSurface surface;
+	/* Cached geometry of the private child X11 window; owned by
+	 * graphics->mutex and updated in init_swapchain / gl_x11_egl_update. */
+	uint32_t width;
+	uint32_t height;
 };
 
 struct gl_platform {
@@ -427,8 +431,11 @@ static bool gl_x11_egl_platform_init_swapchain(struct gs_swap_chain *swap)
 
 	swap->wi->window = wid;
 	swap->wi->surface = surface;
+	swap->wi->width = geometry->width;
+	swap->wi->height = geometry->height;
 
 	xcb_map_window(xcb_conn, wid);
+	xcb_flush(xcb_conn);
 
 	status = true;
 	goto success;
@@ -473,27 +480,36 @@ static void *gl_x11_egl_device_get_device_obj(gs_device_t *device)
 
 static void gl_x11_egl_getclientsize(const struct gs_swap_chain *swap, uint32_t *width, uint32_t *height)
 {
-	xcb_connection_t *xcb_conn = XGetXCBConnection(swap->device->plat->xdisplay);
-	xcb_window_t window = swap->wi->window;
-
-	xcb_get_geometry_reply_t *geometry = get_window_geometry(xcb_conn, window);
-	if (geometry) {
-		*width = geometry->width;
-		*height = geometry->height;
-	}
-
-	free(geometry);
+	if (width)
+		*width = swap->wi->width;
+	if (height)
+		*height = swap->wi->height;
 }
 
 static void gl_x11_egl_update(gs_device_t *device)
 {
-	Display *display = device->plat->xdisplay;
-	xcb_window_t window = device->cur_swap->wi->window;
+	struct gs_swap_chain *swap = device->cur_swap;
+	struct gl_windowinfo *wi = swap->wi;
+	const uint32_t width = swap->info.cx;
+	const uint32_t height = swap->info.cy;
 
-	uint32_t values[] = {device->cur_swap->info.cx, device->cur_swap->info.cy};
+	if (!width || !height || (wi->width == width && wi->height == height))
+		return;
 
-	xcb_configure_window(XGetXCBConnection(display), window, XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT,
-			     values);
+	xcb_connection_t *xcb_conn = XGetXCBConnection(device->plat->xdisplay);
+	const uint32_t values[] = {width, height};
+	const uint16_t mask = XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT;
+
+	/* Confirm the resize and use the server's dimensions before drawing. */
+	xcb_configure_window(xcb_conn, wi->window, mask, values);
+	xcb_flush(xcb_conn);
+
+	xcb_get_geometry_reply_t *geometry = get_window_geometry(xcb_conn, wi->window);
+	if (geometry) {
+		wi->width = geometry->width;
+		wi->height = geometry->height;
+		free(geometry);
+	}
 }
 
 static void gl_x11_egl_clear_context(gs_device_t *device)

@@ -7965,6 +7965,13 @@
                      </property>
                     </widget>
                    </item>
+                   <item row="3" column="1">
+                    <widget class="QCheckBox" name="lowResourceMode">
+                     <property name="text">
+                      <string>Basic.Settings.Advanced.General.LowResourceMode</string>
+                     </property>
+                    </widget>
+                   </item>
                   </layout>
                  </widget>
                 </item>
@@ -8978,6 +8985,7 @@
   <tabstop>scrollArea</tabstop>
   <tabstop>processPriority</tabstop>
   <tabstop>confirmOnExit</tabstop>
+  <tabstop>lowResourceMode</tabstop>
   <tabstop>renderer</tabstop>
   <tabstop>adapter</tabstop>
   <tabstop>colorFormat</tabstop>

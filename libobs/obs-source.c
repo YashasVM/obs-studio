@@ -2411,8 +2411,24 @@ static bool update_async_texrender(struct obs_source *source, const struct obs_s
 	uint32_t cy = source->async_height;
 
 	const char *tech_name = select_conversion_technique(frame->format, frame->full_range, frame->trc);
-	gs_effect_t *conv = obs->video.conversion_effect;
-	gs_technique_t *tech = gs_effect_get_technique(conv, tech_name);
+	struct obs_conversion_effect *cache = &obs->video.conversion;
+
+	gs_technique_t *tech = NULL;
+	if (tech_name) {
+		for (size_t i = 0; i < OBS_COUNTOF(cache->techs); i++) {
+			if (cache->techs[i].name == tech_name) {
+				tech = cache->techs[i].tech;
+				break;
+			}
+		}
+		if (!tech) {
+			tech = gs_effect_get_technique(obs->video.conversion_effect, tech_name);
+			cache->techs[cache->next_tech_slot].name = tech_name;
+			cache->techs[cache->next_tech_slot].tech = tech;
+			cache->next_tech_slot = (cache->next_tech_slot + 1) % OBS_COUNTOF(cache->techs);
+		}
+	}
+
 	const bool linear = need_linear_output(frame->format);
 
 	const bool success = gs_texrender_begin(texrender, cx, cy);
@@ -2427,31 +2443,36 @@ static bool update_async_texrender(struct obs_source *source, const struct obs_s
 		gs_technique_begin_pass(tech, 0);
 
 		if (tex[0])
-			gs_effect_set_texture(gs_effect_get_param_by_name(conv, "image"), tex[0]);
+			gs_effect_set_texture(cache->image[0], tex[0]);
 		if (tex[1])
-			gs_effect_set_texture(gs_effect_get_param_by_name(conv, "image1"), tex[1]);
+			gs_effect_set_texture(cache->image[1], tex[1]);
 		if (tex[2])
-			gs_effect_set_texture(gs_effect_get_param_by_name(conv, "image2"), tex[2]);
+			gs_effect_set_texture(cache->image[2], tex[2]);
 		if (tex[3])
-			gs_effect_set_texture(gs_effect_get_param_by_name(conv, "image3"), tex[3]);
-		set_eparam(conv, "width", (float)cx);
-		set_eparam(conv, "height", (float)cy);
-		set_eparam(conv, "width_d2", (float)cx * 0.5f);
-		set_eparam(conv, "height_d2", (float)cy * 0.5f);
-		set_eparam(conv, "width_x2_i", 0.5f / (float)cx);
-		set_eparam(conv, "height_x2_i", 0.5f / (float)cy);
+			gs_effect_set_texture(cache->image[3], tex[3]);
+		gs_effect_set_float(cache->width, (float)cx);
+		gs_effect_set_float(cache->height, (float)cy);
+		gs_effect_set_float(cache->width_d2, (float)cx * 0.5f);
+		gs_effect_set_float(cache->height_d2, (float)cy * 0.5f);
+		gs_effect_set_float(cache->width_x2_i, 0.5f / (float)cx);
+		gs_effect_set_float(cache->height_x2_i, 0.5f / (float)cy);
 
-		/* BT.2408 says higher than 1000 isn't comfortable */
-		float hlg_peak_level = obs->video.hdr_nominal_peak_level;
-		if (hlg_peak_level > 1000.f)
-			hlg_peak_level = 1000.f;
+		if (frame->trc == VIDEO_TRC_PQ) {
+			gs_effect_set_float(cache->maximum_over_sdr_white_nits,
+					    10000.f / obs_get_video_sdr_white_level());
+			gs_effect_set_float(cache->hdr_lw, (float)frame->max_luminance);
+			gs_effect_set_float(cache->hdr_lmax, obs_get_video_hdr_nominal_peak_level());
+		} else if (frame->trc == VIDEO_TRC_HLG) {
+			/* BT.2408 says higher than 1000 isn't comfortable */
+			float hlg_peak_level = obs->video.hdr_nominal_peak_level;
+			if (hlg_peak_level > 1000.f)
+				hlg_peak_level = 1000.f;
 
-		const float maximum_nits = (frame->trc == VIDEO_TRC_HLG) ? hlg_peak_level : 10000.f;
-		set_eparam(conv, "maximum_over_sdr_white_nits", maximum_nits / obs_get_video_sdr_white_level());
-		const float hlg_exponent = 0.2f + (0.42f * log10f(hlg_peak_level / 1000.f));
-		set_eparam(conv, "hlg_exponent", hlg_exponent);
-		set_eparam(conv, "hdr_lw", (float)frame->max_luminance);
-		set_eparam(conv, "hdr_lmax", obs_get_video_hdr_nominal_peak_level());
+			gs_effect_set_float(cache->maximum_over_sdr_white_nits,
+					    hlg_peak_level / obs_get_video_sdr_white_level());
+			const float hlg_exponent = 0.2f + (0.42f * log10f(hlg_peak_level / 1000.f));
+			gs_effect_set_float(cache->hlg_exponent, hlg_exponent);
+		}
 
 		struct vec4 vec0, vec1, vec2;
 		vec4_set(&vec0, frame->color_matrix[0], frame->color_matrix[1], frame->color_matrix[2],
@@ -2460,14 +2481,12 @@ static bool update_async_texrender(struct obs_source *source, const struct obs_s
 			 frame->color_matrix[7]);
 		vec4_set(&vec2, frame->color_matrix[8], frame->color_matrix[9], frame->color_matrix[10],
 			 frame->color_matrix[11]);
-		gs_effect_set_vec4(gs_effect_get_param_by_name(conv, "color_vec0"), &vec0);
-		gs_effect_set_vec4(gs_effect_get_param_by_name(conv, "color_vec1"), &vec1);
-		gs_effect_set_vec4(gs_effect_get_param_by_name(conv, "color_vec2"), &vec2);
+		gs_effect_set_vec4(cache->color_vec0, &vec0);
+		gs_effect_set_vec4(cache->color_vec1, &vec1);
+		gs_effect_set_vec4(cache->color_vec2, &vec2);
 		if (!frame->full_range) {
-			gs_eparam_t *min_param = gs_effect_get_param_by_name(conv, "color_range_min");
-			gs_effect_set_val(min_param, frame->color_range_min, sizeof(float) * 3);
-			gs_eparam_t *max_param = gs_effect_get_param_by_name(conv, "color_range_max");
-			gs_effect_set_val(max_param, frame->color_range_max, sizeof(float) * 3);
+			gs_effect_set_val(cache->color_range_min, frame->color_range_min, sizeof(float) * 3);
+			gs_effect_set_val(cache->color_range_max, frame->color_range_max, sizeof(float) * 3);
 		}
 
 		gs_load_vertexbuffer(NULL);

@@ -42,4 +42,15 @@ if(ENABLE_UDEV)
   target_compile_definitions(linux-v4l2 PRIVATE HAVE_UDEV)
 endif()
 
+if(OS_LINUX)
+  find_package(FFmpeg 8.0 REQUIRED COMPONENTS swscale)
+  find_package(Libdrm REQUIRED)
+  find_package(Libva REQUIRED)
+  find_package(OpenGL REQUIRED)
+
+  target_sources(linux-v4l2 PRIVATE v4l2-gpu-input.c v4l2-gpu-render.c)
+  target_link_libraries(linux-v4l2 PRIVATE FFmpeg::swscale Libdrm::Libdrm Libva::va OpenGL::GL)
+  target_compile_definitions(linux-v4l2 PRIVATE HAVE_V4L2_GPU_INPUT)
+endif()
+
 set_target_properties_obs(linux-v4l2 PROPERTIES FOLDER plugins PREFIX "")

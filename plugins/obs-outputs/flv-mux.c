@@ -72,22 +72,6 @@ enum datatype_t {
 	DATA_TYPE_OBJECT_END = 9,
 };
 
-static void s_wa4cc(struct serializer *s, enum audio_id_t id)
-{
-	switch (id) {
-	case AUDIO_CODEC_NONE:
-		assert(0 && "Tried to serialize AUDIO_CODEC_NONE");
-		break;
-
-	case AUDIO_CODEC_AAC:
-		s_w8(s, 'm');
-		s_w8(s, 'p');
-		s_w8(s, '4');
-		s_w8(s, 'a');
-		break;
-	}
-}
-
 static void s_w4cc(struct serializer *s, enum video_id_t id)
 {
 	switch (id) {
@@ -306,232 +290,397 @@ void flv_meta_data(obs_output_t *context, uint8_t **output, size_t *size, bool w
 static int32_t last_time = 0;
 #endif
 
-static void flv_video(struct serializer *s, int32_t dts_offset, struct encoder_packet *packet, bool is_header)
+static inline void put_u8(uint8_t **p, uint8_t v)
 {
-	int32_t ct_offset_ms = get_ms_time(packet, packet->pts) - get_ms_time(packet, packet->dts);
-	int32_t time_ms = get_ms_time(packet, packet->dts) - dts_offset;
-
-	if (!packet->data || !packet->size)
-		return;
-
-	s_w8(s, RTMP_PACKET_TYPE_VIDEO);
-
-#ifdef DEBUG_TIMESTAMPS
-	blog(LOG_DEBUG, "Video: %lu", time_ms);
-
-	if (last_time > time_ms)
-		blog(LOG_DEBUG, "Non-monotonic");
-
-	last_time = time_ms;
-#endif
-
-	s_wb24(s, (uint32_t)packet->size + 5);
-	s_wb24(s, (uint32_t)time_ms);
-	s_w8(s, (time_ms >> 24) & 0x7F);
-	s_wb24(s, 0);
-
-	/* these are the 5 extra bytes mentioned above */
-	s_w8(s, packet->keyframe ? 0x17 : 0x27);
-	s_w8(s, is_header ? 0 : 1);
-	s_wb24(s, ct_offset_ms);
-	s_write(s, packet->data, packet->size);
-
-	write_previous_tag_size(s);
+	*(*p)++ = v;
 }
 
-static void flv_audio(struct serializer *s, int32_t dts_offset, struct encoder_packet *packet, bool is_header)
+static inline void put_be24(uint8_t **p, uint32_t v)
 {
+	uint8_t *dst = *p;
+	dst[0] = (uint8_t)(v >> 16);
+	dst[1] = (uint8_t)(v >> 8);
+	dst[2] = (uint8_t)v;
+	*p = dst + 3;
+}
+
+static inline void put_be32(uint8_t **p, uint32_t v)
+{
+	uint8_t *dst = *p;
+	dst[0] = (uint8_t)(v >> 24);
+	dst[1] = (uint8_t)(v >> 16);
+	dst[2] = (uint8_t)(v >> 8);
+	dst[3] = (uint8_t)v;
+	*p = dst + 4;
+}
+
+static inline bool is_valid_audio_codec(enum audio_id_t id)
+{
+	return id == AUDIO_CODEC_AAC;
+}
+
+static inline bool is_valid_video_codec(enum video_id_t id)
+{
+	switch (id) {
+	case CODEC_H264:
+	case CODEC_AV1:
+		return true;
+#ifdef ENABLE_HEVC
+	case CODEC_HEVC:
+		return true;
+#endif
+	default:
+		return false;
+	}
+}
+
+static inline void put_a4cc(uint8_t **p, enum audio_id_t id)
+{
+	switch (id) {
+	case AUDIO_CODEC_NONE:
+		assert(0 && "Tried to serialize AUDIO_CODEC_NONE");
+		break;
+
+	case AUDIO_CODEC_AAC:
+		put_u8(p, 'm');
+		put_u8(p, 'p');
+		put_u8(p, '4');
+		put_u8(p, 'a');
+		break;
+	}
+}
+
+static inline void put_4cc(uint8_t **p, enum video_id_t id)
+{
+	switch (id) {
+	case CODEC_NONE:
+		assert(0 && "Tried to serialize CODEC_NONE");
+		break;
+
+	case CODEC_AV1:
+		put_u8(p, 'a');
+		put_u8(p, 'v');
+		put_u8(p, '0');
+		put_u8(p, '1');
+		break;
+	case CODEC_HEVC:
+#ifdef ENABLE_HEVC
+		put_u8(p, 'h');
+		put_u8(p, 'v');
+		put_u8(p, 'c');
+		put_u8(p, '1');
+		break;
+#else
+		assert(0);
+		break;
+#endif
+	case CODEC_H264:
+		put_u8(p, 'a');
+		put_u8(p, 'v');
+		put_u8(p, 'c');
+		put_u8(p, '1');
+		break;
+	}
+}
+
+static inline void write_flv_tag_envelope(uint8_t *buf, const struct flv_packet_info *info)
+{
+	uint8_t *p = buf;
+	put_u8(&p, info->packet_type);
+	put_be24(&p, (uint32_t)info->body_size);
+	put_be24(&p, info->timestamp);
+	put_u8(&p, (uint8_t)(info->timestamp >> 24));
+	put_be24(&p, 0);
+
+	p = buf + 11 + info->body_size;
+	put_be32(&p, (uint32_t)(11 + info->body_size));
+}
+
+size_t flv_packet_mux_body_size(const struct encoder_packet *packet)
+{
+	if (!packet->data || !packet->size)
+		return 0;
+
+	return packet->size + (packet->type == OBS_ENCODER_VIDEO ? 5 : 2);
+}
+
+void flv_packet_mux_write_body(struct encoder_packet *packet, int32_t dts_offset, bool is_header, uint8_t *dst,
+			       struct flv_packet_info *info)
+{
+	uint8_t *p = dst;
 	int32_t time_ms = get_ms_time(packet, packet->dts) - dts_offset;
 
-	if (!packet->data || !packet->size)
-		return;
-
-	s_w8(s, RTMP_PACKET_TYPE_AUDIO);
+	if (packet->type == OBS_ENCODER_VIDEO) {
+		int32_t ct_offset_ms = get_ms_time(packet, packet->pts) - get_ms_time(packet, packet->dts);
 
 #ifdef DEBUG_TIMESTAMPS
-	blog(LOG_DEBUG, "Audio: %lu", time_ms);
-
-	if (last_time > time_ms)
-		blog(LOG_DEBUG, "Non-monotonic");
-
-	last_time = time_ms;
+		blog(LOG_DEBUG, "Video: %lu", time_ms);
+		if (last_time > time_ms)
+			blog(LOG_DEBUG, "Non-monotonic");
+		last_time = time_ms;
 #endif
 
-	s_wb24(s, (uint32_t)packet->size + 2);
-	s_wb24(s, (uint32_t)time_ms);
-	s_w8(s, (time_ms >> 24) & 0x7F);
-	s_wb24(s, 0);
+		/* 5 extra bytes for AVC header */
+		put_u8(&p, packet->keyframe ? 0x17 : 0x27);
+		put_u8(&p, is_header ? 0 : 1);
+		put_be24(&p, (uint32_t)ct_offset_ms);
+		memcpy(p, packet->data, packet->size);
 
-	/* these are the two extra bytes mentioned above */
-	s_w8(s, 0xaf);
-	s_w8(s, is_header ? 0 : 1);
-	s_write(s, packet->data, packet->size);
+		info->packet_type = RTMP_PACKET_TYPE_VIDEO;
+		info->timestamp = (uint32_t)time_ms & 0x7FFFFFFFu;
+		info->body_size = packet->size + 5;
+	} else {
+#ifdef DEBUG_TIMESTAMPS
+		blog(LOG_DEBUG, "Audio: %lu", time_ms);
+		if (last_time > time_ms)
+			blog(LOG_DEBUG, "Non-monotonic");
+		last_time = time_ms;
+#endif
 
-	write_previous_tag_size(s);
+		/* 2 extra bytes for AAC header */
+		put_u8(&p, 0xaf);
+		put_u8(&p, is_header ? 0 : 1);
+		memcpy(p, packet->data, packet->size);
+
+		info->packet_type = RTMP_PACKET_TYPE_AUDIO;
+		info->timestamp = (uint32_t)time_ms & 0x7FFFFFFFu;
+		info->body_size = packet->size + 2;
+	}
 }
 
 void flv_packet_mux(struct encoder_packet *packet, int32_t dts_offset, uint8_t **output, size_t *size, bool is_header)
 {
-	struct array_output_data data;
-	struct serializer s;
+	size_t body_size = flv_packet_mux_body_size(packet);
+	if (!body_size) {
+		*output = NULL;
+		*size = 0;
+		return;
+	}
 
-	array_output_serializer_init(&s, &data);
+	size_t total_size = 11 + body_size + 4;
+	uint8_t *buf = bmalloc(total_size);
+	struct flv_packet_info info;
 
-	if (packet->type == OBS_ENCODER_VIDEO)
-		flv_video(&s, dts_offset, packet, is_header);
-	else
-		flv_audio(&s, dts_offset, packet, is_header);
+	flv_packet_mux_write_body(packet, dts_offset, is_header, buf + 11, &info);
+	write_flv_tag_envelope(buf, &info);
 
-	*output = data.bytes.array;
-	*size = data.bytes.num;
+	*output = buf;
+	*size = total_size;
 }
 
-void flv_packet_audio_ex(struct encoder_packet *packet, enum audio_id_t codec_id, int32_t dts_offset, uint8_t **output,
-			 size_t *size, int type, size_t idx)
+static inline int resolve_audio_ex_type(enum flv_audio_ex_kind kind)
 {
-	struct array_output_data data;
-	struct serializer s;
+	return (kind == FLV_AUDIO_EX_START) ? AUDIO_PACKETTYPE_SEQ_START : AUDIO_PACKETTYPE_FRAMES;
+}
 
-	array_output_serializer_init(&s, &data);
+size_t flv_packet_audio_ex_body_size(const struct encoder_packet *packet, enum audio_id_t codec_id, size_t idx)
+{
+	if (!packet->data || !packet->size)
+		return 0;
 
+	if (!is_valid_audio_codec(codec_id)) {
+		assert(0 && "Tried to serialize unsupported audio codec");
+		return 0;
+	}
+
+	size_t header_metadata_size = 5; // w8+wa4cc
+	if (idx > 0)
+		header_metadata_size += 2; // w8+w8
+
+	return packet->size + header_metadata_size;
+}
+
+void flv_packet_audio_ex_write_body(struct encoder_packet *packet, enum audio_id_t codec_id, int32_t dts_offset,
+				    enum flv_audio_ex_kind kind, size_t idx, uint8_t *dst, struct flv_packet_info *info)
+{
 	assert(packet->type == OBS_ENCODER_AUDIO);
 
+	int type = resolve_audio_ex_type(kind);
 	int32_t time_ms = get_ms_time(packet, packet->dts) - dts_offset;
-
 	bool is_multitrack = idx > 0;
-
-	if (!packet->data || !packet->size)
-		return;
-
-	int header_metadata_size = 5; // w8+wa4cc
-	if (is_multitrack)
-		header_metadata_size += 2; // w8 + w8
-
-	s_w8(&s, RTMP_PACKET_TYPE_AUDIO);
+	uint8_t *p = dst;
 
 #ifdef DEBUG_TIMESTAMPS
 	blog(LOG_DEBUG, "Audio: %lu", time_ms);
-
 	if (last_time > time_ms)
 		blog(LOG_DEBUG, "Non-monotonic");
-
 	last_time = time_ms;
 #endif
 
-	s_wb24(&s, (uint32_t)packet->size + header_metadata_size);
-	s_wb24(&s, (uint32_t)time_ms);
-	s_w8(&s, (time_ms >> 24) & 0x7F);
-	s_wb24(&s, 0);
-
-	s_w8(&s, AUDIO_HEADER_EX | (is_multitrack ? AUDIO_PACKETTYPE_MULTITRACK : type));
+	put_u8(&p, (uint8_t)(AUDIO_HEADER_EX | (is_multitrack ? AUDIO_PACKETTYPE_MULTITRACK : type)));
 	if (is_multitrack) {
-		s_w8(&s, MULTITRACKTYPE_ONE_TRACK | type);
-		s_wa4cc(&s, codec_id);
-		s_w8(&s, (uint8_t)idx);
+		put_u8(&p, (uint8_t)(MULTITRACKTYPE_ONE_TRACK | type));
+		put_a4cc(&p, codec_id);
+		put_u8(&p, (uint8_t)idx);
 	} else {
-		s_wa4cc(&s, codec_id);
+		put_a4cc(&p, codec_id);
 	}
 
-	s_write(&s, packet->data, packet->size);
+	memcpy(p, packet->data, packet->size);
+	p += packet->size;
 
-	write_previous_tag_size(&s);
-
-	*output = data.bytes.array;
-	*size = data.bytes.num;
+	info->packet_type = RTMP_PACKET_TYPE_AUDIO;
+	info->timestamp = (uint32_t)time_ms & 0x7FFFFFFFu;
+	info->body_size = (size_t)(p - dst);
 }
 
-// Y2023 spec
-void flv_packet_ex(struct encoder_packet *packet, enum video_id_t codec_id, int32_t dts_offset, uint8_t **output,
-		   size_t *size, int type, size_t idx)
+static void flv_packet_audio_ex(struct encoder_packet *packet, enum audio_id_t codec_id, int32_t dts_offset,
+				uint8_t **output, size_t *size, enum flv_audio_ex_kind kind, size_t idx)
 {
-	struct array_output_data data;
-	struct serializer s;
-	array_output_serializer_init(&s, &data);
+	assert(packet->type == OBS_ENCODER_AUDIO);
 
-	assert(packet->type == OBS_ENCODER_VIDEO);
-
-	int32_t time_ms = get_ms_time(packet, packet->dts) - dts_offset;
-
-	bool is_multitrack = idx > 0;
-
-	// packet head
-	int header_metadata_size = 5; // w8+w4cc
-	// 3 extra bytes for composition time offset
-	if ((codec_id == CODEC_H264 || codec_id == CODEC_HEVC) && type == PACKETTYPE_FRAMES) {
-		header_metadata_size += 3; // w24
+	size_t body_size = flv_packet_audio_ex_body_size(packet, codec_id, idx);
+	if (!body_size) {
+		*output = NULL;
+		*size = 0;
+		return;
 	}
-	if (is_multitrack)
+
+	size_t total_size = 11 + body_size + 4;
+	uint8_t *buf = bmalloc(total_size);
+	struct flv_packet_info info;
+
+	flv_packet_audio_ex_write_body(packet, codec_id, dts_offset, kind, idx, buf + 11, &info);
+	assert(info.body_size == body_size);
+	write_flv_tag_envelope(buf, &info);
+
+	*output = buf;
+	*size = 11 + info.body_size + 4;
+}
+
+static inline int resolve_video_ex_type(const struct encoder_packet *packet, enum video_id_t codec_id,
+					enum flv_video_ex_kind kind)
+{
+	switch (kind) {
+	case FLV_VIDEO_EX_START:
+		return PACKETTYPE_SEQ_START;
+	case FLV_VIDEO_EX_END:
+		return PACKETTYPE_SEQ_END;
+	case FLV_VIDEO_EX_FRAMES:
+		// PACKETTYPE_FRAMESX is an optimization to avoid sending composition
+		// time offsets of 0. See Enhanced RTMP spec.
+		if ((codec_id == CODEC_H264 || codec_id == CODEC_HEVC) && packet->dts == packet->pts)
+			return PACKETTYPE_FRAMESX;
+		return PACKETTYPE_FRAMES;
+	}
+
+	return PACKETTYPE_FRAMES;
+}
+
+size_t flv_packet_ex_body_size(const struct encoder_packet *packet, enum video_id_t codec_id,
+			       enum flv_video_ex_kind kind, size_t idx)
+{
+	if (!is_valid_video_codec(codec_id)) {
+		assert(0 && "Tried to serialize unsupported video codec");
+		return 0;
+	}
+
+	int type = resolve_video_ex_type(packet, codec_id, kind);
+	size_t header_metadata_size = 5; // w8+w4cc
+
+	// 3 extra bytes for composition time offset
+	if ((codec_id == CODEC_H264 || codec_id == CODEC_HEVC) && type == PACKETTYPE_FRAMES)
+		header_metadata_size += 3; // w24
+	if (idx > 0)
 		header_metadata_size += 2; // w8+w8
 
-	s_w8(&s, RTMP_PACKET_TYPE_VIDEO);
-	s_wb24(&s, (uint32_t)packet->size + header_metadata_size);
-	s_wtimestamp(&s, time_ms);
-	s_wb24(&s, 0); // always 0
+	return packet->size + header_metadata_size;
+}
 
+void flv_packet_ex_write_body(struct encoder_packet *packet, enum video_id_t codec_id, int32_t dts_offset,
+			      enum flv_video_ex_kind kind, size_t idx, uint8_t *dst, struct flv_packet_info *info)
+{
+	assert(packet->type == OBS_ENCODER_VIDEO);
+
+	int type = resolve_video_ex_type(packet, codec_id, kind);
+	int32_t time_ms = get_ms_time(packet, packet->dts) - dts_offset;
+	bool is_multitrack = idx > 0;
 	uint8_t frame_type = packet->keyframe ? FT_KEY : FT_INTER;
+	uint8_t *p = dst;
 
 	/*
 	 * We only explicitly emit trackIds iff idx > 0.
 	 * The default trackId is 0.
 	 */
 	if (is_multitrack) {
-		s_w8(&s, FRAME_HEADER_EX | PACKETTYPE_MULTITRACK | frame_type);
-		s_w8(&s, MULTITRACKTYPE_ONE_TRACK | type);
-		s_w4cc(&s, codec_id);
+		put_u8(&p, (uint8_t)(FRAME_HEADER_EX | PACKETTYPE_MULTITRACK | frame_type));
+		put_u8(&p, (uint8_t)(MULTITRACKTYPE_ONE_TRACK | type));
+		put_4cc(&p, codec_id);
 		// trackId
-		s_w8(&s, (uint8_t)idx);
+		put_u8(&p, (uint8_t)idx);
 	} else {
-		s_w8(&s, FRAME_HEADER_EX | type | frame_type);
-		s_w4cc(&s, codec_id);
+		put_u8(&p, (uint8_t)(FRAME_HEADER_EX | type | frame_type));
+		put_4cc(&p, codec_id);
 	}
 
 	// H.264/HEVC composition time offset
 	if ((codec_id == CODEC_H264 || codec_id == CODEC_HEVC) && type == PACKETTYPE_FRAMES) {
 		int32_t ct_offset_ms = get_ms_time(packet, packet->pts) - get_ms_time(packet, packet->dts);
-		s_wb24(&s, ct_offset_ms);
+		put_be24(&p, (uint32_t)ct_offset_ms);
 	}
 
 	// packet data
-	s_write(&s, packet->data, packet->size);
+	if (packet->size) {
+		memcpy(p, packet->data, packet->size);
+		p += packet->size;
+	}
 
-	// packet tail
-	write_previous_tag_size(&s);
+	info->packet_type = RTMP_PACKET_TYPE_VIDEO;
+	info->timestamp = (uint32_t)time_ms & 0x7FFFFFFFu;
+	info->body_size = (size_t)(p - dst);
+}
 
-	*output = data.bytes.array;
-	*size = data.bytes.num;
+// Y2023 spec
+static void flv_packet_ex(struct encoder_packet *packet, enum video_id_t codec_id, int32_t dts_offset, uint8_t **output,
+			  size_t *size, enum flv_video_ex_kind kind, size_t idx)
+{
+	assert(packet->type == OBS_ENCODER_VIDEO);
+
+	size_t body_size = flv_packet_ex_body_size(packet, codec_id, kind, idx);
+	if (!body_size) {
+		*output = NULL;
+		*size = 0;
+		return;
+	}
+
+	size_t total_size = 11 + body_size + 4;
+	uint8_t *buf = bmalloc(total_size);
+	struct flv_packet_info info;
+
+	flv_packet_ex_write_body(packet, codec_id, dts_offset, kind, idx, buf + 11, &info);
+	assert(info.body_size == body_size);
+	write_flv_tag_envelope(buf, &info);
+
+	*output = buf;
+	*size = 11 + info.body_size + 4;
 }
 
 void flv_packet_start(struct encoder_packet *packet, enum video_id_t codec, uint8_t **output, size_t *size, size_t idx)
 {
-	flv_packet_ex(packet, codec, 0, output, size, PACKETTYPE_SEQ_START, idx);
+	flv_packet_ex(packet, codec, 0, output, size, FLV_VIDEO_EX_START, idx);
 }
 
 void flv_packet_frames(struct encoder_packet *packet, enum video_id_t codec, int32_t dts_offset, uint8_t **output,
 		       size_t *size, size_t idx)
 {
-	int packet_type = PACKETTYPE_FRAMES;
-	// PACKETTYPE_FRAMESX is an optimization to avoid sending composition
-	// time offsets of 0. See Enhanced RTMP spec.
-	if ((codec == CODEC_H264 || codec == CODEC_HEVC) && packet->dts == packet->pts)
-		packet_type = PACKETTYPE_FRAMESX;
-	flv_packet_ex(packet, codec, dts_offset, output, size, packet_type, idx);
+	flv_packet_ex(packet, codec, dts_offset, output, size, FLV_VIDEO_EX_FRAMES, idx);
 }
 
 void flv_packet_end(struct encoder_packet *packet, enum video_id_t codec, uint8_t **output, size_t *size, size_t idx)
 {
-	flv_packet_ex(packet, codec, 0, output, size, PACKETTYPE_SEQ_END, idx);
+	flv_packet_ex(packet, codec, 0, output, size, FLV_VIDEO_EX_END, idx);
 }
 
 void flv_packet_audio_start(struct encoder_packet *packet, enum audio_id_t codec, uint8_t **output, size_t *size,
 			    size_t idx)
 {
-	flv_packet_audio_ex(packet, codec, 0, output, size, AUDIO_PACKETTYPE_SEQ_START, idx);
+	flv_packet_audio_ex(packet, codec, 0, output, size, FLV_AUDIO_EX_START, idx);
 }
 
 void flv_packet_audio_frames(struct encoder_packet *packet, enum audio_id_t codec, int32_t dts_offset, uint8_t **output,
 			     size_t *size, size_t idx)
 {
-	flv_packet_audio_ex(packet, codec, dts_offset, output, size, AUDIO_PACKETTYPE_FRAMES, idx);
+	flv_packet_audio_ex(packet, codec, dts_offset, output, size, FLV_AUDIO_EX_FRAMES, idx);
 }
 
 void flv_packet_metadata(enum video_id_t codec_id, uint8_t **output, size_t *size, int bits_per_raw_sample,

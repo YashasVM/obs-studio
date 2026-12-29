@@ -590,8 +590,11 @@ void OBSBasic::SetShowing(bool showing)
 		}
 		QTimer::singleShot(0, this, &OBSBasic::hide);
 
-		if (previewEnabled) {
+		if (previewEnabled || IsPreviewProgramMode()) {
 			EnablePreviewDisplay(false);
+		}
+		if (program) {
+			program->SetDisplayEnabled(false);
 		}
 
 #ifdef __APPLE__
@@ -604,8 +607,11 @@ void OBSBasic::SetShowing(bool showing)
 		}
 		QTimer::singleShot(0, this, &OBSBasic::show);
 
-		if (previewEnabled) {
+		if (previewEnabled || IsPreviewProgramMode()) {
 			EnablePreviewDisplay(true);
+		}
+		if (program) {
+			program->SetDisplayEnabled(true);
 		}
 
 #ifdef __APPLE__
