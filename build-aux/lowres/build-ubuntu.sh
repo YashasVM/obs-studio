@@ -93,6 +93,16 @@ done < <(find "${STAGE_DIR}${PREFIX}" -type f -print0)
 echo "==> Stripped binary verification"
 file "${STAGE_DIR}${PREFIX}/bin/obs" "${STAGE_DIR}${PREFIX}/lib/libobs.so.30"
 
+# Ubuntu's FFmpeg uses the GnuTLS build of SRT. Linking the OpenSSL build as well
+# loads two copies with the same symbols, which corrupts memory once SRT is used.
+echo "==> Checking that only one SRT library is loaded"
+OBS_FFMPEG="$(find "${STAGE_DIR}${PREFIX}/lib" -name obs-ffmpeg.so)"
+SRT_LIBS="$(ldd "${OBS_FFMPEG}" | awk '/libsrt/ {print $1}' | sort -u)"
+if [[ "$(wc -w <<< "${SRT_LIBS}")" -gt 1 ]]; then
+  echo "ERROR: obs-ffmpeg loads several SRT libraries: ${SRT_LIBS//$'\n'/ }. Build with libsrt-gnutls-dev." >&2
+  exit 1
+fi
+
 echo "==> Assembling .deb tree"
 mkdir -p \
   "${DEB_ROOT}/DEBIAN" \

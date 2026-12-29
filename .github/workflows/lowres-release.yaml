@@ -84,7 +84,7 @@ jobs:
             libswscale-dev \
             libx264-dev \
             librist-dev \
-            libsrt-openssl-dev \
+            libsrt-gnutls-dev \
             libspeexdsp-dev \
             libfontconfig-dev \
             libfreetype-dev \
