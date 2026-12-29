@@ -5,6 +5,8 @@
 #include <QPointer>
 #include <QWidget>
 
+class QWindow;
+
 #define GREY_COLOR_BACKGROUND 0xFF4C4C4C
 
 class OBSQTDisplay : public QWidget {
@@ -16,6 +18,7 @@ class OBSQTDisplay : public QWidget {
 	bool destroying = false;
 	bool displayEnabled = true;
 	QPointer<QWidget> watchedWindow;
+	QPointer<QWindow> watchedNativeWindow;
 
 	void WatchTopLevelWindow();
 	void RegisterDisplay();

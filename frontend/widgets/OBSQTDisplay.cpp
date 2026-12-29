@@ -124,6 +124,9 @@ OBSQTDisplay::OBSQTDisplay(QWidget *parent, Qt::WindowFlags flags) : QWidget(par
 
 		QSize size = GetPixelSize(this);
 		obs_display_resize(display, size.width(), size.height());
+		WatchTopLevelWindow();
+		MarkDisplayDirty();
+		UpdateDisplayVisibility();
 	};
 
 	connect(windowHandle(), &QWindow::visibleChanged, this, windowVisible);
@@ -136,6 +139,9 @@ OBSQTDisplay::~OBSQTDisplay()
 {
 	if (watchedWindow) {
 		watchedWindow->removeEventFilter(this);
+	}
+	if (watchedNativeWindow) {
+		watchedNativeWindow->removeEventFilter(this);
 	}
 	ReleaseDisplay();
 }
@@ -263,9 +269,11 @@ void OBSQTDisplay::OnLowResourceModeChanged(bool)
 void OBSQTDisplay::ThrottleTickCallback(void *, float seconds)
 {
 	std::lock_guard<std::mutex> lock(displayRegistryMutex);
-	bool drewNonDirtyThisFrame = false;
+	size_t mostOverdueIdx = displayRegistry.size();
+	float mostOverdueSec = 0.0f;
 
-	for (DisplayThrottleEntry &entry : displayRegistry) {
+	for (size_t i = 0; i < displayRegistry.size(); ++i) {
+		DisplayThrottleEntry &entry = displayRegistry[i];
 		if (!entry.display) {
 			continue;
 		}
@@ -279,14 +287,19 @@ void OBSQTDisplay::ThrottleTickCallback(void *, float seconds)
 		}
 
 		entry.accumSec += seconds;
-		bool drawThisFrame = false;
-		if (entry.dirty) {
-			drawThisFrame = true;
-		} else if (entry.accumSec >= kLowResDisplayIntervalSec && !drewNonDirtyThisFrame) {
-			drawThisFrame = true;
-			drewNonDirtyThisFrame = true;
+		if (!entry.dirty && entry.accumSec >= kLowResDisplayIntervalSec && entry.accumSec > mostOverdueSec) {
+			mostOverdueSec = entry.accumSec;
+			mostOverdueIdx = i;
+		}
+	}
+
+	for (size_t i = 0; i < displayRegistry.size(); ++i) {
+		DisplayThrottleEntry &entry = displayRegistry[i];
+		if (!entry.display || !(entry.userEnabled && entry.surfaceVisible)) {
+			continue;
 		}
 
+		const bool drawThisFrame = entry.dirty || (i == mostOverdueIdx);
 		if (drawThisFrame) {
 			entry.accumSec = 0.0f;
 			entry.dirty = false;
@@ -302,15 +315,25 @@ void OBSQTDisplay::WatchTopLevelWindow()
 	if (top == this) {
 		top = nullptr;
 	}
-	if (top == watchedWindow) {
-		return;
+	if (top != watchedWindow) {
+		if (watchedWindow) {
+			watchedWindow->removeEventFilter(this);
+		}
+		watchedWindow = top;
+		if (watchedWindow) {
+			watchedWindow->installEventFilter(this);
+		}
 	}
-	if (watchedWindow) {
-		watchedWindow->removeEventFilter(this);
-	}
-	watchedWindow = top;
-	if (watchedWindow) {
-		watchedWindow->installEventFilter(this);
+
+	QWindow *topWin = top ? top->windowHandle() : nullptr;
+	if (topWin != watchedNativeWindow) {
+		if (watchedNativeWindow) {
+			watchedNativeWindow->removeEventFilter(this);
+		}
+		watchedNativeWindow = topWin;
+		if (watchedNativeWindow) {
+			watchedNativeWindow->installEventFilter(this);
+		}
 	}
 }
 
@@ -318,7 +341,9 @@ bool OBSQTDisplay::IsDisplaySurfaceVisible() const
 {
 	QWidget *top = window();
 	QWindow *handle = windowHandle();
-	return isVisible() && top && top->isVisible() && !top->isMinimized() && handle && handle->isExposed();
+	QWindow *topHandle = (top && top != this) ? top->windowHandle() : nullptr;
+	return isVisible() && top && top->isVisible() && !top->isMinimized() && handle && handle->isExposed() &&
+	       (!topHandle || topHandle->isExposed());
 }
 
 void OBSQTDisplay::SetDisplayEnabled(bool enable)
@@ -439,11 +464,13 @@ void OBSQTDisplay::changeEvent(QEvent *event)
 
 bool OBSQTDisplay::eventFilter(QObject *obj, QEvent *event)
 {
-	if (obj == watchedWindow) {
+	if (obj == watchedWindow || obj == watchedNativeWindow) {
 		switch (event->type()) {
 		case QEvent::WindowStateChange:
 		case QEvent::Show:
 		case QEvent::Hide:
+		case QEvent::Expose:
+			WatchTopLevelWindow();
 			UpdateDisplayVisibility();
 			break;
 		default:
@@ -456,6 +483,10 @@ bool OBSQTDisplay::eventFilter(QObject *obj, QEvent *event)
 void OBSQTDisplay::paintEvent(QPaintEvent *event)
 {
 	CreateDisplay();
+	if (display) {
+		WatchTopLevelWindow();
+		UpdateDisplayVisibility();
+	}
 
 	QWidget::paintEvent(event);
 }
