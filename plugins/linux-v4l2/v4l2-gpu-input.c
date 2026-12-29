@@ -497,7 +497,7 @@ static const char *get_name(void *unused)
 static obs_properties_t *get_properties(void *opaque)
 {
 	struct v4l2_gpu_input *input = opaque;
-	return v4l2_input_properties(input->source, true);
+	return v4l2_input_properties(input ? input->source : NULL, true);
 }
 
 static void update(void *opaque, obs_data_t *settings)

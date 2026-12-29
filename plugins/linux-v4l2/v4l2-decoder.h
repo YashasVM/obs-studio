@@ -25,6 +25,8 @@ extern "C" {
 #include <libavformat/avformat.h>
 #include <libavutil/pixfmt.h>
 
+struct obs_source_frame;
+
 /**
  * Data structure for decoder
  */

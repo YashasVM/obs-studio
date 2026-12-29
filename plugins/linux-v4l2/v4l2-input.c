@@ -828,7 +828,9 @@ obs_properties_t *v4l2_input_properties(obs_source_t *source, bool encoded_only)
 	obs_properties_t *ctrl_props = obs_properties_create();
 	obs_properties_add_group(props, "controls", obs_module_text("CameraCtrls"), OBS_GROUP_NORMAL, ctrl_props);
 
-	obs_data_t *settings = obs_source_get_settings(source);
+	obs_data_t *settings = source ? obs_source_get_settings(source) : obs_data_create();
+	if (!source)
+		v4l2_defaults(settings);
 	v4l2_device_list(device_list, settings);
 	obs_data_release(settings);
 
@@ -843,7 +845,7 @@ obs_properties_t *v4l2_input_properties(obs_source_t *source, bool encoded_only)
 static obs_properties_t *v4l2_properties(void *vptr)
 {
 	V4L2_DATA(vptr);
-	return v4l2_input_properties(data->source, false);
+	return v4l2_input_properties(data ? data->source : NULL, false);
 }
 
 static void v4l2_terminate(struct v4l2_data *data)

@@ -257,14 +257,17 @@ int_fast32_t v4l2_set_framerate(int_fast32_t dev, int64_t *framerate)
 
 int_fast32_t v4l2_set_standard(int_fast32_t dev, int *standard)
 {
-	if (!dev || !standard)
+	if (dev < 0 || !standard)
 		return -1;
 
+	v4l2_std_id std_id = 0;
 	if (*standard == -1) {
-		if (v4l2_ioctl(dev, VIDIOC_G_STD, standard) < 0)
+		if (v4l2_ioctl(dev, VIDIOC_G_STD, &std_id) < 0)
 			return -1;
+		*standard = (int)std_id;
 	} else {
-		if (v4l2_ioctl(dev, VIDIOC_S_STD, standard) < 0)
+		std_id = (uint32_t)*standard;
+		if (v4l2_ioctl(dev, VIDIOC_S_STD, &std_id) < 0)
 			return -1;
 	}
 
