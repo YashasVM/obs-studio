@@ -180,23 +180,29 @@ struct gs_texture *gl_egl_create_texture_from_eglimage(EGLDisplay egl_display, u
 	UNUSED_PARAMETER(egl_display);
 	UNUSED_PARAMETER(target);
 
-	struct gs_texture *texture = NULL;
-	texture = gs_texture_create(width, height, color_format, 1, NULL, GS_GL_DUMMYTEX | GS_RENDER_TARGET);
-	const GLuint gltex = *(GLuint *)gs_texture_get_obj(texture);
+	gl_clear_errors("EGLImage texture import");
+	struct gs_texture *texture =
+		gs_texture_create(width, height, color_format, 1, NULL, GS_GL_DUMMYTEX | GS_RENDER_TARGET);
+	if (!texture)
+		return NULL;
 
-	gl_bind_texture(GL_TEXTURE_2D, gltex);
-	gl_tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-	gl_tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	const GLuint gltex = *(GLuint *)gs_texture_get_obj(texture);
+	if (!gl_bind_texture(GL_TEXTURE_2D, gltex) ||
+	    !gl_tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST) ||
+	    !gl_tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST))
+		goto fail;
 
 	glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, image);
-	if (!gl_success("glEGLImageTargetTexture2DOES")) {
-		gs_texture_destroy(texture);
-		texture = NULL;
-	}
+	if (!gl_success("glEGLImageTargetTexture2DOES"))
+		goto fail;
 
 	gl_bind_texture(GL_TEXTURE_2D, 0);
-
 	return texture;
+
+fail:
+	gl_bind_texture(GL_TEXTURE_2D, 0);
+	gs_texture_destroy(texture);
+	return NULL;
 }
 
 bool gl_egl_enum_adapters(EGLDisplay display, bool (*callback)(void *param, const char *name, uint32_t id), void *param)

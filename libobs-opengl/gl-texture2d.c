@@ -194,22 +194,26 @@ bool gs_texture_map(gs_texture_t *tex, uint8_t **ptr, uint32_t *linesize)
 		goto fail;
 	}
 
+	gl_clear_errors("gs_texture_map");
 	if (!gl_bind_buffer(GL_PIXEL_UNPACK_BUFFER, tex2d->unpack_buffer))
-		goto fail;
+		goto unbind;
 
-	*ptr = glMapBufferRange(GL_PIXEL_UNPACK_BUFFER, 0, tex2d->unpack_buffer_size,
-				GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT);
-	if (!gl_success("glMapBufferRange") || !*ptr) {
-		gl_bind_buffer(GL_PIXEL_UNPACK_BUFFER, 0);
-		goto fail;
+	uint8_t *mapped = glMapBufferRange(GL_PIXEL_UNPACK_BUFFER, 0, tex2d->unpack_buffer_size,
+					   GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT);
+	if (!mapped) {
+		gl_success("glMapBufferRange");
+		goto unbind;
 	}
 
 	gl_bind_buffer(GL_PIXEL_UNPACK_BUFFER, 0);
+	*ptr = mapped;
 
 	*linesize = tex2d->width * gs_get_format_bpp(tex->format) / 8;
 	*linesize = (*linesize + 3) & 0xFFFFFFFC;
 	return true;
 
+unbind:
+	gl_bind_buffer(GL_PIXEL_UNPACK_BUFFER, 0);
 fail:
 	blog(LOG_ERROR, "gs_texture_map (GL) failed");
 	return false;
@@ -221,11 +225,12 @@ void gs_texture_unmap(gs_texture_t *tex)
 	if (!is_texture_2d(tex, "gs_texture_unmap"))
 		goto failed;
 
+	gl_clear_errors("gs_texture_unmap");
 	if (!gl_bind_buffer(GL_PIXEL_UNPACK_BUFFER, tex2d->unpack_buffer))
 		goto failed;
 
-	glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER);
-	if (!gl_success("glUnmapBuffer"))
+	const GLboolean valid = glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER);
+	if (!gl_success("glUnmapBuffer") || !valid)
 		goto failed;
 
 	if (!gl_bind_texture(GL_TEXTURE_2D, tex2d->base.texture))
