@@ -186,3 +186,7 @@ OBS's Linux plugin loader (`PluginModuleLoader_Linux`) searches:
 
 3. Wait for **Low-Resource Ubuntu 26.04 Release** to go green, review the
    generated **draft** GitHub release, and publish when ready.
+   *(Note: `lowres-*` tag pushes run the workflow from `low-resource` directly;
+   manual `workflow_dispatch` runs from the Actions tab also require either
+   setting `low-resource` as the fork's default branch or having
+   `.github/workflows/lowres-release.yaml` on the default branch.)*

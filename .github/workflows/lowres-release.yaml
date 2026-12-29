@@ -20,6 +20,12 @@ on:
   push:
     tags:
       - 'lowres-*'
+  pull_request:
+    branches:
+      - low-resource
+    paths:
+      - '.github/workflows/lowres-release.yaml'
+      - 'build-aux/lowres/**'
 
 permissions:
   contents: read
