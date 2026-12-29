@@ -955,7 +955,7 @@ bool device_framebuffer_srgb_enabled(gs_device_t *device)
 	UNUSED_PARAMETER(device);
 
 	const GLboolean enabled = glIsEnabled(GL_FRAMEBUFFER_SRGB);
-	gl_debug_success("glIsEnabled");
+	gl_success("glIsEnabled");
 	return enabled == GL_TRUE;
 }
 
@@ -1064,7 +1064,7 @@ static void update_viewproj_matrix(struct gs_device *device)
 		glFrontFace(GL_CCW);
 	}
 
-	gl_debug_success("glFrontFace");
+	gl_success("glFrontFace");
 
 	matrix4_mul(&device->cur_viewproj, &device->cur_view, &cur_proj);
 	matrix4_transpose(&device->cur_viewproj, &device->cur_viewproj);
@@ -1123,14 +1123,14 @@ void device_draw(gs_device_t *device, enum gs_draw_mode draw_mode, uint32_t star
 
 	if (program != device->cur_program && device->cur_program) {
 		glUseProgram(0);
-		gl_debug_success("glUseProgram (zero)");
+		gl_success("glUseProgram (zero)");
 	}
 
 	if (program != device->cur_program) {
 		device->cur_program = program;
 
 		glUseProgram(program->obj);
-		if (!gl_debug_success("glUseProgram"))
+		if (!gl_success("glUseProgram"))
 			goto fail;
 	}
 
@@ -1142,14 +1142,14 @@ void device_draw(gs_device_t *device, enum gs_draw_mode draw_mode, uint32_t star
 		if (num_verts == 0)
 			num_verts = (uint32_t)device->cur_index_buffer->num;
 		glDrawElements(topology, num_verts, ib->gl_type, (const GLvoid *)(start_vert * ib->width));
-		if (!gl_debug_success("glDrawElements"))
+		if (!gl_success("glDrawElements"))
 			goto fail;
 
 	} else {
 		if (num_verts == 0)
 			num_verts = (uint32_t)device->cur_vertex_buffer->num;
 		glDrawArrays(topology, start_vert, num_verts);
-		if (!gl_debug_success("glDrawArrays"))
+		if (!gl_success("glDrawArrays"))
 			goto fail;
 	}
 
@@ -1185,7 +1185,7 @@ void device_clear(gs_device_t *device, uint32_t clear_flags, const struct vec4 *
 	}
 
 	glClear(gl_flags);
-	if (!gl_debug_success("glClear"))
+	if (!gl_success("glClear"))
 		blog(LOG_ERROR, "device_clear (GL) failed");
 
 	UNUSED_PARAMETER(device);
@@ -1279,7 +1279,7 @@ void device_blend_function(gs_device_t *device, enum gs_blend_type src, enum gs_
 	GLenum gl_dst = convert_gs_blend_type(dest);
 
 	glBlendFunc(gl_src, gl_dst);
-	if (!gl_debug_success("glBlendFunc"))
+	if (!gl_success("glBlendFunc"))
 		blog(LOG_ERROR, "device_blend_function (GL) failed");
 
 	UNUSED_PARAMETER(device);
@@ -1294,7 +1294,7 @@ void device_blend_function_separate(gs_device_t *device, enum gs_blend_type src_
 	GLenum gl_dst_a = convert_gs_blend_type(dest_a);
 
 	glBlendFuncSeparate(gl_src_c, gl_dst_c, gl_src_a, gl_dst_a);
-	if (!gl_debug_success("glBlendFuncSeparate"))
+	if (!gl_success("glBlendFuncSeparate"))
 		blog(LOG_ERROR, "device_blend_function_separate (GL) failed");
 
 	UNUSED_PARAMETER(device);
@@ -1305,7 +1305,7 @@ void device_blend_op(gs_device_t *device, enum gs_blend_op_type op)
 	GLenum gl_blend_op = convert_gs_blend_op_type(op);
 
 	glBlendEquation(gl_blend_op);
-	if (!gl_debug_success("glBlendEquation"))
+	if (!gl_success("glBlendEquation"))
 		blog(LOG_ERROR, "device_blend_op (GL) failed");
 
 	UNUSED_PARAMETER(device);
@@ -1316,7 +1316,7 @@ void device_depth_function(gs_device_t *device, enum gs_depth_test test)
 	GLenum gl_test = convert_gs_depth_test(test);
 
 	glDepthFunc(gl_test);
-	if (!gl_debug_success("glDepthFunc"))
+	if (!gl_success("glDepthFunc"))
 		blog(LOG_ERROR, "device_depth_function (GL) failed");
 
 	UNUSED_PARAMETER(device);
@@ -1328,7 +1328,7 @@ void device_stencil_function(gs_device_t *device, enum gs_stencil_side side, enu
 	GLenum gl_test = convert_gs_depth_test(test);
 
 	glStencilFuncSeparate(gl_side, gl_test, 0, 0xFFFFFFFF);
-	if (!gl_debug_success("glStencilFuncSeparate"))
+	if (!gl_success("glStencilFuncSeparate"))
 		blog(LOG_ERROR, "device_stencil_function (GL) failed");
 
 	UNUSED_PARAMETER(device);
@@ -1343,7 +1343,7 @@ void device_stencil_op(gs_device_t *device, enum gs_stencil_side side, enum gs_s
 	GLenum gl_zpass = convert_gs_stencil_op(zpass);
 
 	glStencilOpSeparate(gl_side, gl_fail, gl_zfail, gl_zpass);
-	if (!gl_debug_success("glStencilOpSeparate"))
+	if (!gl_success("glStencilOpSeparate"))
 		blog(LOG_ERROR, "device_stencil_op (GL) failed");
 
 	UNUSED_PARAMETER(device);
@@ -1377,7 +1377,7 @@ void device_set_viewport(gs_device_t *device, int x, int y, int width, int heigh
 		gl_y = base_height - y - height;
 
 	glViewport(x, gl_y, width, height);
-	if (!gl_debug_success("glViewport"))
+	if (!gl_success("glViewport"))
 		blog(LOG_ERROR, "device_set_viewport (GL) failed");
 
 	device->cur_viewport.x = x;
@@ -1397,7 +1397,7 @@ void device_set_scissor_rect(gs_device_t *device, const struct gs_rect *rect)
 
 	if (rect != NULL) {
 		glScissor(rect->x, rect->y, rect->cx, rect->cy);
-		if (gl_debug_success("glScissor") && gl_enable(GL_SCISSOR_TEST))
+		if (gl_success("glScissor") && gl_enable(GL_SCISSOR_TEST))
 			return;
 
 	} else if (gl_disable(GL_SCISSOR_TEST)) {

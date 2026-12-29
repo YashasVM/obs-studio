@@ -218,11 +218,11 @@ static bool load_vb_buffer(struct shader_attrib *attrib, struct gs_vertex_buffer
 		return false;
 
 	glVertexAttribPointer(id, width, type, GL_TRUE, 0, 0);
-	if (!gl_debug_success("glVertexAttribPointer"))
+	if (!gl_success("glVertexAttribPointer"))
 		success = false;
 
 	glEnableVertexAttribArray(id);
-	if (!gl_debug_success("glEnableVertexAttribArray"))
+	if (!gl_success("glEnableVertexAttribArray"))
 		success = false;
 
 	if (!gl_bind_buffer(GL_ARRAY_BUFFER, 0))

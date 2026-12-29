@@ -87,16 +87,6 @@ static inline bool gl_success(const char *funcname)
 	return true;
 }
 
-static inline bool gl_debug_success(const char *funcname)
-{
-#ifdef _DEBUG
-	return gl_success(funcname);
-#else
-	UNUSED_PARAMETER(funcname);
-	return true;
-#endif
-}
-
 static inline bool gl_gen_textures(GLsizei num_texture, GLuint *textures)
 {
 	glGenTextures(num_texture, textures);
@@ -106,7 +96,7 @@ static inline bool gl_gen_textures(GLsizei num_texture, GLuint *textures)
 static inline bool gl_bind_texture(GLenum target, GLuint texture)
 {
 	glBindTexture(target, texture);
-	return gl_debug_success("glBindTexture");
+	return gl_success("glBindTexture");
 }
 
 static inline void gl_delete_textures(GLsizei num_buffers, GLuint *buffers)
@@ -124,7 +114,7 @@ static inline bool gl_gen_buffers(GLsizei num_buffers, GLuint *buffers)
 static inline bool gl_bind_buffer(GLenum target, GLuint buffer)
 {
 	glBindBuffer(target, buffer);
-	return gl_debug_success("glBindBuffer");
+	return gl_success("glBindBuffer");
 }
 
 static inline void gl_delete_buffers(GLsizei num_buffers, GLuint *buffers)
@@ -142,7 +132,7 @@ static inline bool gl_gen_vertex_arrays(GLsizei num_arrays, GLuint *arrays)
 static inline bool gl_bind_vertex_array(GLuint array)
 {
 	glBindVertexArray(array);
-	return gl_debug_success("glBindVertexArray");
+	return gl_success("glBindVertexArray");
 }
 
 static inline void gl_delete_vertex_arrays(GLsizei num_arrays, GLuint *arrays)
@@ -178,43 +168,43 @@ static inline void gl_delete_framebuffers(GLsizei num_arrays, GLuint *arrays)
 static inline bool gl_tex_param_f(GLenum target, GLenum param, GLfloat val)
 {
 	glTexParameterf(target, param, val);
-	return gl_debug_success("glTexParameterf");
+	return gl_success("glTexParameterf");
 }
 
 static inline bool gl_tex_param_fv(GLenum target, GLenum param, GLfloat *val)
 {
 	glTexParameterfv(target, param, val);
-	return gl_debug_success("glTexParameterf");
+	return gl_success("glTexParameterf");
 }
 
 static inline bool gl_tex_param_i(GLenum target, GLenum param, GLint val)
 {
 	glTexParameteri(target, param, val);
-	return gl_debug_success("glTexParameteri");
+	return gl_success("glTexParameteri");
 }
 
 static inline bool gl_active_texture(GLenum texture_id)
 {
 	glActiveTexture(texture_id);
-	return gl_debug_success("glActiveTexture");
+	return gl_success("glActiveTexture");
 }
 
 static inline bool gl_enable(GLenum capability)
 {
 	glEnable(capability);
-	return gl_debug_success("glEnable");
+	return gl_success("glEnable");
 }
 
 static inline bool gl_disable(GLenum capability)
 {
 	glDisable(capability);
-	return gl_debug_success("glDisable");
+	return gl_success("glDisable");
 }
 
 static inline bool gl_cull_face(GLenum faces)
 {
 	glCullFace(faces);
-	return gl_debug_success("glCullFace");
+	return gl_success("glCullFace");
 }
 
 static inline bool gl_get_integer_v(GLenum pname, GLint *params)
