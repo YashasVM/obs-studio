@@ -187,7 +187,8 @@ static int write_packet(struct flv_output *stream, struct encoder_packet *packet
 	stream->last_packet_ts = get_ms_time(packet, packet->dts);
 
 	flv_packet_mux(packet, is_header ? 0 : stream->start_dts_offset, &data, &size, is_header);
-	fwrite(data, 1, size, stream->file);
+	if (data && size)
+		fwrite(data, 1, size, stream->file);
 	bfree(data);
 
 	return ret;
@@ -208,7 +209,8 @@ static int write_packet_ex(struct flv_output *stream, struct encoder_packet *pac
 		flv_packet_frames(packet, stream->video_codec[idx], stream->start_dts_offset, &data, &size, idx);
 	}
 
-	fwrite(data, 1, size, stream->file);
+	if (data && size)
+		fwrite(data, 1, size, stream->file);
 	bfree(data);
 
 	// manually created packets
@@ -232,7 +234,8 @@ static int write_audio_packet_ex(struct flv_output *stream, struct encoder_packe
 		flv_packet_audio_frames(packet, stream->audio_codec[idx], stream->start_dts_offset, &data, &size, idx);
 	}
 
-	fwrite(data, 1, size, stream->file);
+	if (data && size)
+		fwrite(data, 1, size, stream->file);
 	bfree(data);
 
 	return ret;
@@ -395,7 +398,8 @@ static bool write_video_metadata(struct flv_output *stream, size_t idx)
 	flv_packet_metadata(stream->video_codec[idx], &data, &size, bits_per_raw_sample, pri, trc, spc, 0,
 			    max_luminance, idx);
 
-	fwrite(data, 1, size, stream->file);
+	if (data && size)
+		fwrite(data, 1, size, stream->file);
 	bfree(data);
 
 	return true;

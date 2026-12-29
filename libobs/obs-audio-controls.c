@@ -66,9 +66,15 @@ struct obs_volmeter {
 	obs_source_t *source;
 	enum obs_fader_type type;
 	float cur_db;
+	/* protected by mutex; cached db_to_mul(cur_db) to avoid per-packet powf */
+	float cur_mul;
 
 	pthread_mutex_t callback_mutex;
 	DARRAY(struct meter_cb) callbacks;
+	/* updated under callback_mutex, read atomically to skip DSP with no listeners */
+	volatile long callback_count;
+	/* set when DSP is skipped so prev_samples is cleared before next active packet */
+	volatile bool prev_samples_stale;
 
 	enum obs_peak_meter_type peak_meter_type;
 	unsigned int update_ms;
@@ -234,6 +240,7 @@ static void volmeter_source_volume_changed(void *vptr, calldata_t *calldata)
 
 	float mul = (float)calldata_float(calldata, "volume");
 	volmeter->cur_db = mul_to_db(mul);
+	volmeter->cur_mul = db_to_mul(volmeter->cur_db);
 
 	pthread_mutex_unlock(&volmeter->mutex);
 }
@@ -305,7 +312,35 @@ static int get_nr_channels_from_audio_data(const struct audio_data *data)
 		r = fmaxf(r, x4_mem[3]);   \
 	} while (false)
 
-/* Calculate the true peak over a set of samples.
+/* x4(d, c, b, a)  -->  a + b + c + d
+ */
+static inline float hsum_ps(__m128 v)
+{
+	__m128 shuf = _mm_shuffle_ps(v, v, _MM_SHUFFLE(2, 3, 0, 1));
+	__m128 sums = _mm_add_ps(v, shuf);
+	shuf = _mm_movehl_ps(shuf, sums);
+	sums = _mm_add_ss(sums, shuf);
+	return _mm_cvtss_f32(sums);
+}
+
+static float get_sum_sq_unaligned(const float *samples, size_t nr_samples)
+{
+	__m128 sum_sq = _mm_setzero_ps();
+	size_t i = 0;
+	for (; (i + 3) < nr_samples; i += 4) {
+		__m128 v = _mm_loadu_ps(&samples[i]);
+		sum_sq = _mm_add_ps(sum_sq, _mm_mul_ps(v, v));
+	}
+
+	float sum = hsum_ps(sum_sq);
+	for (; i < nr_samples; i++) {
+		float sample = samples[i];
+		sum += sample * sample;
+	}
+	return sum;
+}
+
+/* Calculate the true peak and sum of squares over a set of samples.
  * The algorithm implements 5x oversampling by using Whittaker-Shannon
  * interpolation over four samples.
  *
@@ -313,11 +348,12 @@ static int get_nr_channels_from_audio_data(const struct audio_data *data)
  * The oversamples are taken at locations t=-0.3, -0.1, +0.1, +0.3
  *
  * @param previous_samples  Last 4 samples from the previous iteration.
- * @param samples           The samples to find the peak in.
- * @param nr_samples        Number of sets of 4 samples.
+ * @param samples           The samples to find the peak in (16-byte aligned).
+ * @param nr_samples        Number of samples.
+ * @param out_sum_sq        Receives the sum of squared samples for RMS.
  * @returns 5 times oversampled true-peak from the set of samples.
  */
-static float get_true_peak(__m128 previous_samples, const float *samples, size_t nr_samples)
+static float get_true_peak(__m128 previous_samples, const float *samples, size_t nr_samples, float *out_sum_sq)
 {
 	/* These are normalized-sinc parameters for interpolating over sample
 	 * points which are located at x-coords: -1.5, -0.5, +0.5, +1.5.
@@ -326,11 +362,21 @@ static float get_true_peak(__m128 previous_samples, const float *samples, size_t
 	const __m128 m1 = _mm_set_ps(-0.216236f, 0.756827f, 0.504551f, -0.189207f);
 	const __m128 p1 = _mm_set_ps(-0.189207f, 0.504551f, 0.756827f, -0.216236f);
 	const __m128 p3 = _mm_set_ps(-0.103943f, 0.233872f, 0.935489f, -0.155915f);
+	const __m128 zero = _mm_setzero_ps();
 
 	__m128 work = previous_samples;
 	__m128 peak = abs_ps(previous_samples);
-	for (size_t i = 0; (i + 3) < nr_samples; i += 4) {
+	__m128 sum_sq = zero;
+	size_t i = 0;
+	for (; (i + 3) < nr_samples; i += 4) {
 		__m128 new_work = _mm_load_ps(&samples[i]);
+		if (_mm_movemask_ps(_mm_cmpeq_ps(_mm_or_ps(work, new_work), zero)) == 0xF) {
+			work = new_work;
+			continue;
+		}
+
+		sum_sq = _mm_add_ps(sum_sq, _mm_mul_ps(new_work, new_work));
+
 		__m128 intrp_samples;
 
 		/* Include the actual sample values in the peak. */
@@ -355,6 +401,13 @@ static float get_true_peak(__m128 previous_samples, const float *samples, size_t
 		peak = _mm_max_ps(peak, abs_ps(intrp_samples));
 	}
 
+	float sum = hsum_ps(sum_sq);
+	for (; i < nr_samples; i++) {
+		float sample = samples[i];
+		sum += sample * sample;
+	}
+	*out_sum_sq = sum;
+
 	float r;
 	hmax_ps(r, peak);
 	return r;
@@ -363,13 +416,23 @@ static float get_true_peak(__m128 previous_samples, const float *samples, size_t
 /* points contain the first four samples to calculate the sinc interpolation
  * over. They will have come from a previous iteration.
  */
-static float get_sample_peak(__m128 previous_samples, const float *samples, size_t nr_samples)
+static float get_sample_peak(__m128 previous_samples, const float *samples, size_t nr_samples, float *out_sum_sq)
 {
 	__m128 peak = abs_ps(previous_samples);
-	for (size_t i = 0; (i + 3) < nr_samples; i += 4) {
+	__m128 sum_sq = _mm_setzero_ps();
+	size_t i = 0;
+	for (; (i + 3) < nr_samples; i += 4) {
 		__m128 new_work = _mm_load_ps(&samples[i]);
 		peak = _mm_max_ps(peak, abs_ps(new_work));
+		sum_sq = _mm_add_ps(sum_sq, _mm_mul_ps(new_work, new_work));
 	}
+
+	float sum = hsum_ps(sum_sq);
+	for (; i < nr_samples; i++) {
+		float sample = samples[i];
+		sum += sample * sample;
+	}
+	*out_sum_sq = sum;
 
 	float r;
 	hmax_ps(r, peak);
@@ -412,81 +475,57 @@ static void volmeter_process_peak_last_samples(obs_volmeter_t *volmeter, int cha
 	}
 }
 
-static void volmeter_process_peak(obs_volmeter_t *volmeter, const struct audio_data *data, int nr_channels)
+static int volmeter_process_audio_data(obs_volmeter_t *volmeter, const struct audio_data *data)
 {
-	int nr_samples = data->frames;
+	int nr_channels = get_nr_channels_from_audio_data(data);
+	size_t nr_samples = data->frames;
 	int channel_nr = 0;
+
 	for (int plane_nr = 0; channel_nr < nr_channels; plane_nr++) {
 		float *samples = (float *)data->data[plane_nr];
 		if (!samples) {
 			continue;
 		}
+
+		float sum_sq = 0.0f;
 		if (((uintptr_t)samples & 0xf) > 0) {
 			printf("Audio plane %i is not aligned %p skipping "
 			       "peak volume measurement.\n",
 			       plane_nr, samples);
-			volmeter->peak[channel_nr] = 1.0;
-			channel_nr++;
-			continue;
+			volmeter->peak[channel_nr] = 1.0f;
+			sum_sq = get_sum_sq_unaligned(samples, nr_samples);
+		} else {
+			/* volmeter->prev_samples may not be aligned to 16 bytes;
+			 * use unaligned load. */
+			__m128 previous_samples = _mm_loadu_ps(volmeter->prev_samples[channel_nr]);
+
+			float peak;
+			switch (volmeter->peak_meter_type) {
+			case TRUE_PEAK_METER:
+				peak = get_true_peak(previous_samples, samples, nr_samples, &sum_sq);
+				break;
+
+			case SAMPLE_PEAK_METER:
+			default:
+				peak = get_sample_peak(previous_samples, samples, nr_samples, &sum_sq);
+				break;
+			}
+
+			volmeter_process_peak_last_samples(volmeter, channel_nr, samples, nr_samples);
+			volmeter->peak[channel_nr] = peak;
 		}
 
-		/* volmeter->prev_samples may not be aligned to 16 bytes;
-		 * use unaligned load. */
-		__m128 previous_samples = _mm_loadu_ps(volmeter->prev_samples[channel_nr]);
-
-		float peak;
-		switch (volmeter->peak_meter_type) {
-		case TRUE_PEAK_METER:
-			peak = get_true_peak(previous_samples, samples, nr_samples);
-			break;
-
-		case SAMPLE_PEAK_METER:
-		default:
-			peak = get_sample_peak(previous_samples, samples, nr_samples);
-			break;
-		}
-
-		volmeter_process_peak_last_samples(volmeter, channel_nr, samples, nr_samples);
-
-		volmeter->peak[channel_nr] = peak;
-
+		volmeter->magnitude[channel_nr] = nr_samples ? sqrtf(sum_sq / (float)nr_samples) : 0.0f;
 		channel_nr++;
 	}
 
-	/* Clear the peak of the channels that have not been handled. */
+	/* Clear the peak and magnitude of the channels that have not been handled. */
 	for (; channel_nr < MAX_AUDIO_CHANNELS; channel_nr++) {
-		volmeter->peak[channel_nr] = 0.0;
+		volmeter->peak[channel_nr] = 0.0f;
+		volmeter->magnitude[channel_nr] = 0.0f;
 	}
-}
 
-static void volmeter_process_magnitude(obs_volmeter_t *volmeter, const struct audio_data *data, int nr_channels)
-{
-	size_t nr_samples = data->frames;
-
-	int channel_nr = 0;
-	for (int plane_nr = 0; channel_nr < nr_channels; plane_nr++) {
-		float *samples = (float *)data->data[plane_nr];
-		if (!samples) {
-			continue;
-		}
-
-		float sum = 0.0;
-		for (size_t i = 0; i < nr_samples; i++) {
-			float sample = samples[i];
-			sum += sample * sample;
-		}
-		volmeter->magnitude[channel_nr] = sqrtf(sum / nr_samples);
-
-		channel_nr++;
-	}
-}
-
-static void volmeter_process_audio_data(obs_volmeter_t *volmeter, const struct audio_data *data)
-{
-	int nr_channels = get_nr_channels_from_audio_data(data);
-
-	volmeter_process_peak(volmeter, data, nr_channels);
-	volmeter_process_magnitude(volmeter, data, nr_channels);
+	return nr_channels;
 }
 
 static void volmeter_source_data_received(void *vptr, obs_source_t *source, const struct audio_data *data, bool muted)
@@ -497,20 +536,36 @@ static void volmeter_source_data_received(void *vptr, obs_source_t *source, cons
 	float peak[MAX_AUDIO_CHANNELS];
 	float input_peak[MAX_AUDIO_CHANNELS];
 
+	if (os_atomic_load_long(&volmeter->callback_count) == 0) {
+		if (!os_atomic_load_bool(&volmeter->prev_samples_stale))
+			os_atomic_set_bool(&volmeter->prev_samples_stale, true);
+		return;
+	}
+
 	pthread_mutex_lock(&volmeter->mutex);
 
-	volmeter_process_audio_data(volmeter, data);
+	if (os_atomic_load_bool(&volmeter->prev_samples_stale)) {
+		memset(volmeter->prev_samples, 0, sizeof(volmeter->prev_samples));
+		os_atomic_set_bool(&volmeter->prev_samples_stale, false);
+	}
+
+	int nr_channels = volmeter_process_audio_data(volmeter, data);
 
 	// Adjust magnitude/peak based on the volume level set by the user.
 	// And convert to dB.
-	mul = muted && !obs_source_muted(source) ? 0.0f : db_to_mul(volmeter->cur_db);
-	for (int channel_nr = 0; channel_nr < MAX_AUDIO_CHANNELS; channel_nr++) {
+	mul = muted && !obs_source_muted(source) ? 0.0f : volmeter->cur_mul;
+	for (int channel_nr = 0; channel_nr < nr_channels; channel_nr++) {
 		magnitude[channel_nr] = mul_to_db(volmeter->magnitude[channel_nr] * mul);
 		peak[channel_nr] = mul_to_db(volmeter->peak[channel_nr] * mul);
 
 		/* The input-peak is NOT adjusted with volume, so that the user
 		 * can check the input-gain. */
 		input_peak[channel_nr] = mul_to_db(volmeter->peak[channel_nr]);
+	}
+	for (int channel_nr = nr_channels; channel_nr < MAX_AUDIO_CHANNELS; channel_nr++) {
+		magnitude[channel_nr] = -INFINITY;
+		peak[channel_nr] = -INFINITY;
+		input_peak[channel_nr] = -INFINITY;
 	}
 
 	pthread_mutex_unlock(&volmeter->mutex);
@@ -742,6 +797,7 @@ obs_volmeter_t *obs_volmeter_create(enum obs_fader_type type)
 		goto fail;
 
 	volmeter->type = type;
+	volmeter->cur_mul = 1.0f;
 
 	return volmeter;
 fail:
@@ -782,6 +838,7 @@ bool obs_volmeter_attach_source(obs_volmeter_t *volmeter, obs_source_t *source)
 
 	volmeter->source = source;
 	volmeter->cur_db = mul_to_db(vol);
+	volmeter->cur_mul = db_to_mul(volmeter->cur_db);
 
 	pthread_mutex_unlock(&volmeter->mutex);
 
@@ -847,6 +904,7 @@ void obs_volmeter_add_callback(obs_volmeter_t *volmeter, obs_volmeter_updated_t 
 
 	pthread_mutex_lock(&volmeter->callback_mutex);
 	da_push_back(volmeter->callbacks, &cb);
+	os_atomic_set_long(&volmeter->callback_count, (long)volmeter->callbacks.num);
 	pthread_mutex_unlock(&volmeter->callback_mutex);
 }
 
@@ -859,6 +917,7 @@ void obs_volmeter_remove_callback(obs_volmeter_t *volmeter, obs_volmeter_updated
 
 	pthread_mutex_lock(&volmeter->callback_mutex);
 	da_erase_item(volmeter->callbacks, &cb);
+	os_atomic_set_long(&volmeter->callback_count, (long)volmeter->callbacks.num);
 	pthread_mutex_unlock(&volmeter->callback_mutex);
 }
 

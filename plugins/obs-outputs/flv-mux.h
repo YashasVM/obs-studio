@@ -77,3 +77,35 @@ extern void flv_packet_audio_start(struct encoder_packet *packet, enum audio_id_
 				   size_t idx);
 extern void flv_packet_audio_frames(struct encoder_packet *packet, enum audio_id_t codec, int32_t dts_offset,
 				    uint8_t **output, size_t *size, size_t idx);
+
+struct flv_packet_info {
+	uint8_t packet_type;
+	uint32_t timestamp;
+	size_t body_size;
+};
+
+enum flv_video_ex_kind {
+	FLV_VIDEO_EX_START = 1,
+	FLV_VIDEO_EX_FRAMES,
+	FLV_VIDEO_EX_END,
+};
+
+enum flv_audio_ex_kind {
+	FLV_AUDIO_EX_START = 1,
+	FLV_AUDIO_EX_FRAMES,
+};
+
+extern size_t flv_packet_mux_body_size(const struct encoder_packet *packet);
+extern void flv_packet_mux_write_body(struct encoder_packet *packet, int32_t dts_offset, bool is_header, uint8_t *dst,
+				      struct flv_packet_info *info);
+
+extern size_t flv_packet_ex_body_size(const struct encoder_packet *packet, enum video_id_t codec,
+				      enum flv_video_ex_kind kind, size_t idx);
+extern void flv_packet_ex_write_body(struct encoder_packet *packet, enum video_id_t codec, int32_t dts_offset,
+				     enum flv_video_ex_kind kind, size_t idx, uint8_t *dst,
+				     struct flv_packet_info *info);
+
+extern size_t flv_packet_audio_ex_body_size(const struct encoder_packet *packet, enum audio_id_t codec, size_t idx);
+extern void flv_packet_audio_ex_write_body(struct encoder_packet *packet, enum audio_id_t codec, int32_t dts_offset,
+					   enum flv_audio_ex_kind kind, size_t idx, uint8_t *dst,
+					   struct flv_packet_info *info);
