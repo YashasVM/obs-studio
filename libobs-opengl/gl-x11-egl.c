@@ -74,6 +74,10 @@ struct gl_windowinfo {
 	 */
 	xcb_window_t window;
 	EGLSurface surface;
+	/* Cached geometry of the private child X11 window; owned by
+	 * graphics->mutex and updated in init_swapchain / gl_x11_egl_update. */
+	uint32_t width;
+	uint32_t height;
 };
 
 struct gl_platform {
@@ -427,6 +431,8 @@ static bool gl_x11_egl_platform_init_swapchain(struct gs_swap_chain *swap)
 
 	swap->wi->window = wid;
 	swap->wi->surface = surface;
+	swap->wi->width = geometry->width;
+	swap->wi->height = geometry->height;
 
 	xcb_map_window(xcb_conn, wid);
 
@@ -473,16 +479,10 @@ static void *gl_x11_egl_device_get_device_obj(gs_device_t *device)
 
 static void gl_x11_egl_getclientsize(const struct gs_swap_chain *swap, uint32_t *width, uint32_t *height)
 {
-	xcb_connection_t *xcb_conn = XGetXCBConnection(swap->device->plat->xdisplay);
-	xcb_window_t window = swap->wi->window;
-
-	xcb_get_geometry_reply_t *geometry = get_window_geometry(xcb_conn, window);
-	if (geometry) {
-		*width = geometry->width;
-		*height = geometry->height;
-	}
-
-	free(geometry);
+	if (width)
+		*width = swap->wi->width;
+	if (height)
+		*height = swap->wi->height;
 }
 
 static void gl_x11_egl_update(gs_device_t *device)
@@ -494,6 +494,10 @@ static void gl_x11_egl_update(gs_device_t *device)
 
 	xcb_configure_window(XGetXCBConnection(display), window, XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT,
 			     values);
+	if (values[0] && values[1]) {
+		device->cur_swap->wi->width = values[0];
+		device->cur_swap->wi->height = values[1];
+	}
 }
 
 static void gl_x11_egl_clear_context(gs_device_t *device)
