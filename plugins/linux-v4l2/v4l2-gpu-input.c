@@ -65,7 +65,8 @@ struct capture_format_state {
 struct software_conversion {
 	SwsContext *scaler;
 	int properties[9];
-	int setup_status;
+	uint64_t retry_setup_at;
+	unsigned int setup_failures;
 	unsigned int failures;
 };
 
@@ -106,6 +107,7 @@ struct v4l2_frame_pacer {
 	int64_t delay_ns;
 	int64_t last_tick_ns;
 	int64_t last_enqueue_ns;
+	int64_t last_selected_capture_ns;
 	uint64_t last_observed_seq;
 };
 
@@ -320,13 +322,28 @@ static AVFrame *v4l2_pacer_select(struct v4l2_frame_pacer *pacer, struct v4l2_pa
 	const int64_t deadline = now_ns - pacer->delay_ns - V4L2_PACING_JITTER_NS;
 	size_t selected = 0;
 	if (capture_period < frame_period - frame_period / 20) {
-		/* Downsample only pictures due by this tick. Keep younger arrivals
-		 * queued to cover jitter around the next tick. */
 		const int64_t downsample_deadline = deadline - 1000000LL;
 		if (queue[0].capture_ns > downsample_deadline && !pacer->anchored)
 			return NULL;
 		while (selected + 1 < *count && queue[selected + 1].capture_ns <= downsample_deadline)
 			selected++;
+
+		const int64_t stride = (frame_period + capture_period / 2) / capture_period;
+		if (pacer->anchored && llabs(frame_period - stride * capture_period) < capture_period / 20) {
+			/* For near-integer decimation, keep the current capture phase
+			 * until it moves half a capture period past the deadline band.
+			 * Small variations in decode time then cannot change parity. */
+			const int64_t next_capture = pacer->last_selected_capture_ns + stride * capture_period;
+			for (size_t i = 0; i < *count; i++) {
+				const int64_t ts = queue[i].capture_ns;
+				if (llabs(ts - next_capture) < capture_period / 2 &&
+				    ts <= downsample_deadline + capture_period / 2 &&
+				    ts > downsample_deadline - 3 * capture_period / 2) {
+					selected = i;
+					break;
+				}
+			}
+		}
 	} else if (capture_period <= frame_period + frame_period / 20) {
 		/* Near one-to-one, prime a small reserve. A slow camera only
 		 * repeats on underrun. Advance over a frame only once its
@@ -339,6 +356,7 @@ static AVFrame *v4l2_pacer_select(struct v4l2_frame_pacer *pacer, struct v4l2_pa
 		    (capture_period < frame_period - frame_period / 5000 || *count == V4L2_GPU_QUEUE_CAP))
 			selected = 1;
 	}
+	pacer->last_selected_capture_ns = queue[selected].capture_ns;
 	pacer->anchored = true;
 	return take_paced_frame(queue, count, selected, dropped, dropped_count);
 }
@@ -391,15 +409,13 @@ static bool dv_timings_differ(const struct v4l2_dv_timings *a, const struct v4l2
 }
 
 static bool device_format_changed(int dev, const struct capture_format_state *active,
-				  struct v4l2_dv_timings *detected)
+				  const struct capture_settings *settings)
 {
-	if (active->has_dv_timings) {
+	if (active->has_dv_timings && settings->timing == -1) {
 		struct v4l2_dv_timings queried = {0};
 		if (v4l2_ioctl(dev, VIDIOC_QUERY_DV_TIMINGS, &queried) == 0 &&
-		    dv_timings_differ(&queried, &active->dv_timings)) {
-			*detected = queried;
+		    dv_timings_differ(&queried, &active->dv_timings))
 			return true;
-		}
 	}
 
 	struct v4l2_format fmt = {.type = V4L2_BUF_TYPE_VIDEO_CAPTURE};
@@ -417,13 +433,43 @@ static bool device_format_changed(int dev, const struct capture_format_state *ac
 			return true;
 	}
 
-	if (active->has_std) {
+	if (active->has_std && settings->standard == -1) {
 		v4l2_std_id queried = 0;
 		if (v4l2_ioctl(dev, VIDIOC_QUERYSTD, &queried) == 0 && queried && !(queried & active->std_id))
 			return true;
 	}
 
 	return false;
+}
+
+/* Honor explicitly selected modes. Auto mode follows the live signal
+ * and queries it again on each open, including after a rejected mode. */
+static int configure_standard(int dev, int configured)
+{
+	if (configured != -1)
+		return v4l2_set_standard(dev, &configured);
+
+	v4l2_std_id detected = 0;
+	v4l2_std_id current = 0;
+	const int status = v4l2_ioctl(dev, VIDIOC_G_STD, &current);
+	if (v4l2_ioctl(dev, VIDIOC_QUERYSTD, &detected) == 0 && detected && !(detected & current))
+		return v4l2_ioctl(dev, VIDIOC_S_STD, &detected);
+	return status;
+}
+
+static int configure_dv_timings(int dev, int configured)
+{
+	if (configured != -1)
+		return v4l2_set_dv_timing(dev, &configured);
+
+	struct v4l2_dv_timings detected = {0};
+	if (v4l2_ioctl(dev, VIDIOC_QUERY_DV_TIMINGS, &detected) < 0)
+		return 0;
+
+	struct v4l2_dv_timings current = {0};
+	if (v4l2_ioctl(dev, VIDIOC_G_DV_TIMINGS, &current) == 0 && !dv_timings_differ(&detected, &current))
+		return 0;
+	return v4l2_ioctl(dev, VIDIOC_S_DV_TIMINGS, &detected);
 }
 
 static bool stream_current(struct v4l2_gpu_input *input, uint64_t generation)
@@ -435,7 +481,7 @@ static bool stream_current(struct v4l2_gpu_input *input, uint64_t generation)
 }
 
 static int open_capture(struct capture_settings *settings, struct v4l2_buffer_data *buffers,
-			struct capture_format_state *active_fmt, struct v4l2_dv_timings *detected)
+			struct capture_format_state *active_fmt)
 {
 	memset(active_fmt, 0, sizeof(*active_fmt));
 	const int dev = v4l2_open(settings->device, O_RDWR | O_NONBLOCK | O_CLOEXEC);
@@ -446,17 +492,13 @@ static int open_capture(struct capture_settings *settings, struct v4l2_buffer_da
 	if (v4l2_set_input(dev, &settings->input) < 0 || v4l2_get_input_caps(dev, settings->input, &caps) < 0)
 		goto fail;
 	if (caps & V4L2_IN_CAP_STD) {
-		if (v4l2_set_standard(dev, &settings->standard) < 0)
+		if (configure_standard(dev, settings->standard) < 0)
 			goto fail;
 		settings->resolution = settings->framerate = -1;
 	}
 	if (caps & V4L2_IN_CAP_DV_TIMINGS) {
-		if (detected->bt.width) {
-			if (v4l2_ioctl(dev, VIDIOC_S_DV_TIMINGS, detected) < 0)
-				goto fail;
-		} else if (v4l2_set_dv_timing(dev, &settings->timing) < 0) {
+		if (configure_dv_timings(dev, settings->timing) < 0)
 			goto fail;
-		}
 		settings->resolution = settings->framerate = -1;
 	}
 
@@ -616,7 +658,7 @@ static bool sync_surface(const AVFrame *frame)
 	return vaSyncSurface(device->display, (uintptr_t)frame->data[3]) == VA_STATUS_SUCCESS;
 }
 
-static AVFrame *software_frame(struct software_conversion *conversion, const AVFrame *frame)
+static AVFrame *software_frame(struct software_conversion *conversion, const AVFrame *frame, uint64_t now_ns)
 {
 	const int field_flags = frame->flags & (AV_FRAME_FLAG_INTERLACED | AV_FRAME_FLAG_TOP_FIELD_FIRST);
 	const int properties[] = {frame->format, frame->width, frame->height, frame->colorspace,
@@ -634,27 +676,39 @@ static AVFrame *software_frame(struct software_conversion *conversion, const AVF
 		.pts = frame->pts,
 	};
 
-	if (!conversion->scaler) {
-		conversion->scaler = sws_alloc_context();
-		if (!conversion->scaler) {
-			if (++conversion->failures == 5)
-				blog(LOG_ERROR, "Could not allocate the software video converter");
-			return NULL;
-		}
-		conversion->scaler->threads = 1;
-	}
-
-	if (memcmp(conversion->properties, properties, sizeof(properties)) != 0) {
+	const bool changed = memcmp(conversion->properties, properties, sizeof(properties)) != 0;
+	if (changed) {
 		memcpy(conversion->properties, properties, sizeof(properties));
 		conversion->failures = 0;
-		conversion->setup_status = sws_frame_setup(conversion->scaler, &target, frame);
-		if (conversion->setup_status < 0)
-			blog(LOG_ERROR, "Software video conversion unavailable for %s / %s (%s)",
-			     av_get_pix_fmt_name(frame->format), av_color_space_name(frame->colorspace),
-			     av_err2str(conversion->setup_status));
+		conversion->setup_failures = 0;
+		conversion->retry_setup_at = 0;
 	}
-	if (conversion->setup_status < 0)
-		return NULL;
+
+	if (changed || !conversion->scaler) {
+		if (now_ns < conversion->retry_setup_at)
+			return NULL;
+		if (!conversion->scaler)
+			conversion->scaler = sws_alloc_context();
+		int setup_status = AVERROR(ENOMEM);
+		if (conversion->scaler) {
+			conversion->scaler->threads = 1;
+			setup_status = sws_frame_setup(conversion->scaler, &target, frame);
+		}
+		if (setup_status < 0) {
+			if (!conversion->setup_failures)
+				blog(LOG_ERROR, "Software video conversion unavailable for %s / %s (%s), retrying",
+				     av_get_pix_fmt_name(frame->format), av_color_space_name(frame->colorspace),
+				     av_err2str(setup_status));
+			const int delay_ms = restart_backoff_ms(conversion->setup_failures);
+			if (conversion->setup_failures < 4)
+				conversion->setup_failures++;
+			conversion->retry_setup_at = now_ns + (uint64_t)delay_ms * 1000000ULL;
+			sws_free_context(&conversion->scaler);
+			return NULL;
+		}
+		conversion->setup_failures = 0;
+		conversion->retry_setup_at = 0;
+	}
 
 	AVFrame *output = av_frame_alloc();
 	int status = AVERROR(ENOMEM);
@@ -761,7 +815,7 @@ static bool read_capture(struct v4l2_gpu_input *input, uint64_t generation, int 
 			blog(LOG_WARNING, "VAAPI cannot decode the selected stream format, using software decoding");
 			*software_logged = true;
 		}
-		AVFrame *rgb = software_frame(conversion, newest);
+		AVFrame *rgb = software_frame(conversion, newest, dq_ns);
 		av_frame_free(&newest);
 		newest = rgb;
 	}
@@ -774,7 +828,7 @@ static bool read_capture(struct v4l2_gpu_input *input, uint64_t generation, int 
 
 static enum stream_exit capture_stream(struct v4l2_gpu_input *input, struct capture_settings *settings,
 				       uint64_t generation, bool force_software, bool *waiting_for_device,
-				       bool *got_good_frame, struct v4l2_dv_timings *detected)
+				       bool *got_good_frame)
 {
 	struct v4l2_buffer_data buffers = {0};
 	struct v4l2_decoder decoder = {0};
@@ -782,7 +836,7 @@ static enum stream_exit capture_stream(struct v4l2_gpu_input *input, struct capt
 	struct software_conversion conversion = {0};
 	*got_good_frame = false;
 
-	const int dev = open_capture(settings, &buffers, &active_fmt, detected);
+	const int dev = open_capture(settings, &buffers, &active_fmt);
 	if (dev < 0) {
 		if (!*waiting_for_device)
 			blog(LOG_WARNING, "Waiting for %s with a supported capture format", settings->device);
@@ -823,7 +877,7 @@ static enum stream_exit capture_stream(struct v4l2_gpu_input *input, struct capt
 		if (!stream_current(input, generation))
 			break;
 		if (result == CAPTURE_FORMAT_CHANGED) {
-			if (!device_format_changed(dev, &active_fmt, detected)) {
+			if (!device_format_changed(dev, &active_fmt, settings)) {
 				blog(LOG_DEBUG, "Ignoring unchanged source-change event on %s", settings->device);
 				continue;
 			}
@@ -866,8 +920,6 @@ static void *capture_thread(void *opaque)
 	bool waiting_for_device = false;
 	char *selected_device = NULL;
 	unsigned int no_frame_restarts = 0;
-	uint64_t previous_generation = 0;
-	struct v4l2_dv_timings detected = {0};
 
 	for (;;) {
 		pthread_mutex_lock(&input->lock);
@@ -884,10 +936,6 @@ static void *capture_thread(void *opaque)
 
 		if (stopping)
 			break;
-		if (generation != previous_generation) {
-			previous_generation = generation;
-			memset(&detected, 0, sizeof(detected));
-		}
 		if (!enabled) {
 			no_frame_restarts = 0;
 			wait_capture(input, -1, -1);
@@ -903,7 +951,7 @@ static void *capture_thread(void *opaque)
 
 		bool got_good_frame = false;
 		const enum stream_exit exit_reason = capture_stream(input, &settings, generation, force_software,
-								    &waiting_for_device, &got_good_frame, &detected);
+								    &waiting_for_device, &got_good_frame);
 		bfree(settings.device);
 		bfree(settings.render_node);
 

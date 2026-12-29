@@ -12,6 +12,7 @@ struct stats {
 	int repeats;
 	int skips;
 	int longest_gap;
+	int uneven_steps;
 	int64_t latency_ns;
 };
 
@@ -28,6 +29,8 @@ static struct stats simulate(double capture_fps, int output_fps, int phase, int 
 	const int64_t render_period = llround(1e9 / output_fps);
 	const int64_t capture_period = llround(1e9 / capture_fps);
 	const int64_t origin = 1000000000LL + render_period * phase / 16;
+	const int min_step = (int)fmax(1, floor(capture_fps / output_fps));
+	const int max_step = (int)fmax(1, ceil(capture_fps / output_fps));
 	const bool faults = mode >= 3;
 	const bool arrival_jitter = mode % 3 != 0;
 	const bool timestamp_jitter = mode % 3 == 2;
@@ -101,7 +104,10 @@ static struct stats simulate(double capture_fps, int output_fps, int phase, int 
 		const int picked = (int)(uintptr_t)frame - 1;
 		assert(picked > last);
 		if (last >= 0) {
-			result.skips += picked - last - 1;
+			const int step = picked - last;
+			result.skips += step - 1;
+			if (step < min_step || step > max_step)
+				result.uneven_steps++;
 			if (gap > result.longest_gap)
 				result.longest_gap = gap;
 		}
@@ -115,11 +121,45 @@ static struct stats simulate(double capture_fps, int output_fps, int phase, int 
 	return result;
 }
 
+static void test_paired_delay(void)
+{
+	const int64_t capture_period = 16666667LL;
+	const int64_t render_period = 33333333LL;
+	const int64_t start = 1000000000LL;
+	struct v4l2_frame_pacer pacer = {0};
+	struct v4l2_paced_frame queue[V4L2_GPU_QUEUE_CAP];
+	size_t count = 0;
+	uint64_t seq = 0;
+	int index = 0;
+	int previous = 0;
+	int64_t ts = start + render_period - 14000000LL;
+
+	for (int tick = 1; tick <= 1800; tick++) {
+		const int64_t now = start + tick * render_period;
+		int64_t enqueue = ts + ((index / 2) % 2 ? 7000000LL : 3000000LL);
+		while (enqueue <= now) {
+			v4l2_queue_push(queue, &count, &seq, (AVFrame *)(uintptr_t)(index + 1), ts, enqueue,
+					capture_period);
+			ts += capture_period;
+			index++;
+			enqueue = ts + ((index / 2) % 2 ? 7000000LL : 3000000LL);
+		}
+		AVFrame *dropped[V4L2_GPU_QUEUE_CAP];
+		size_t dropped_count;
+		AVFrame *frame = v4l2_pacer_select(&pacer, queue, &count, now, render_period, dropped, &dropped_count);
+		const int selected = (int)(uintptr_t)frame;
+		assert(selected && (!previous || selected - previous == 2));
+		previous = selected;
+	}
+	puts("60 -> 30 fps, 14 ms phase and paired 3/7 ms delay: all 1,799 steps advance by two frames");
+}
+
 int main(void)
 {
 	const double inputs[] = {24, 25, 30000.0 / 1001, 30, 30.03, 50, 60000.0 / 1001, 60};
 	const int outputs[] = {30, 50, 60};
 	bool passed = true;
+	test_paired_delay();
 	for (size_t i = 2; i <= 4; i++) {
 		const struct stats steady = simulate(inputs[i], 30, 14, 1);
 		printf("Near-phase %.3f -> 30 fps: %d repeats, %d skips, %d-tick gap\n",
@@ -132,6 +172,7 @@ int main(void)
 		for (size_t i = 0; i < OBS_COUNTOF(inputs); i++) {
 			int worst_loss = 0;
 			int worst_gap = 0;
+			int worst_uneven = 0;
 			int64_t worst_latency = 0;
 			for (int mode = 0; mode < 6; mode++) {
 				for (int phase = 0; phase < 16; phase++) {
@@ -144,18 +185,20 @@ int main(void)
 						worst_gap = s.longest_gap;
 					if (s.latency_ns > worst_latency)
 						worst_latency = s.latency_ns;
+					if (mode < 3 && s.uneven_steps > worst_uneven)
+						worst_uneven = s.uneven_steps;
 					if (loss > (mode >= 3 ? 4 : 2) || s.latency_ns > 2e9 / output ||
-					    s.longest_gap > ceil(output / inputs[i]) + 1) {
+					    s.longest_gap > ceil(output / inputs[i]) + 1 || (mode < 3 && s.uneven_steps)) {
 						fprintf(stderr, "FAILED %.3f -> %d phase %d mode %d: %d repeats, %d skips, "
-								"%d missing, %.2f ms latency\n",
+								"%d missing, %.2f ms latency, %d uneven steps\n",
 							inputs[i], output, phase, mode, s.repeats, s.skips, loss,
-							s.latency_ns / 1e6);
+							s.latency_ns / 1e6, s.uneven_steps);
 						passed = false;
 					}
 				}
 			}
-			printf("%6.2f -> %d fps: up to %d missing, %d-tick gap, %.2f ms latency\n", inputs[i], output,
-			       worst_loss, worst_gap, worst_latency / 1e6);
+			printf("%6.2f -> %d fps: up to %d missing, %d-tick gap, %.2f ms latency, %d uneven steps without faults\n",
+			       inputs[i], output, worst_loss, worst_gap, worst_latency / 1e6, worst_uneven);
 		}
 	}
 	return passed ? 0 : 1;
