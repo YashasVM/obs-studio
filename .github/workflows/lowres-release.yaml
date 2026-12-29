@@ -233,10 +233,11 @@ jobs:
 
           ver_out="$(obs-lowres --version)"
           echo "obs-lowres --version => ${ver_out}"
-          echo "${ver_out}" | grep -Fq "${EXPECTED_VERSION}"
+          [[ "${ver_out}" == *"${EXPECTED_VERSION}"* ]]
 
           # Verify qt6-svg-plugins is installed as a dependency
-          dpkg -s qt6-svg-plugins | grep -q 'Status: install ok installed'
+          qt_svg_status="$(dpkg-query -W -f='${Status}' qt6-svg-plugins)"
+          [[ "${qt_svg_status}" == "install ok installed" ]]
 
           # Short headless Xvfb startup check
           export HOME=/tmp/obs-smoke-home

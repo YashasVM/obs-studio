@@ -215,23 +215,25 @@ dpkg-deb --root-owner-group --build "${DEB_ROOT}" "${OUT_DIR}/${DEB_NAME}"
 
 echo "==> Verifying .deb metadata and conflict-free paths"
 dpkg-deb -I "${OUT_DIR}/${DEB_NAME}"
-DEB_CONTENTS="$(dpkg-deb -c "${OUT_DIR}/${DEB_NAME}")"
+DEB_CONTENTS_FILE="${WORK_PKG_DIR}/deb-contents.txt"
+dpkg-deb -c "${OUT_DIR}/${DEB_NAME}" > "${DEB_CONTENTS_FILE}"
 
 for forbidden in './usr/bin/obs ' './usr/lib/' './usr/share/obs/' 'com.obsproject.Studio'; do
-  if printf '%s\n' "${DEB_CONTENTS}" | grep -Fq "${forbidden}"; then
+  if grep -Fq "${forbidden}" "${DEB_CONTENTS_FILE}"; then
     echo "ERROR: Found conflicting path matching '${forbidden}' in ${DEB_NAME}" >&2
     exit 1
   fi
 done
 
 for required in './usr/bin/obs-lowres' './usr/share/applications/obs-lowres.desktop' './opt/obs-studio-lowres/bin/obs'; do
-  if ! printf '%s\n' "${DEB_CONTENTS}" | grep -Fq "${required}"; then
+  if ! grep -Fq "${required}" "${DEB_CONTENTS_FILE}"; then
     echo "ERROR: Missing expected path '${required}' in ${DEB_NAME}" >&2
     exit 1
   fi
 done
 
-if ! dpkg-deb -f "${OUT_DIR}/${DEB_NAME}" Depends | grep -q 'qt6-svg-plugins'; then
+DEB_DEPENDS="$(dpkg-deb -f "${OUT_DIR}/${DEB_NAME}" Depends)"
+if [[ "${DEB_DEPENDS}" != *"qt6-svg-plugins"* ]]; then
   echo "ERROR: qt6-svg-plugins missing from Depends" >&2
   exit 1
 fi
