@@ -22,6 +22,7 @@ constexpr int CLIP_FLASH_DURATION_MS = 1000;
 constexpr int TICK_SIZE = 2;
 constexpr int TICK_DB_INTERVAL = 6;
 constexpr int FAST_METER_INTERVAL_MS = 16;
+constexpr int LOW_RES_METER_INTERVAL_MS = 100;
 constexpr int IDLE_CHECK_INTERVAL_MS = 500;
 
 constexpr const char *TICK_LABEL_TOKEN = "-88";
@@ -399,6 +400,7 @@ VolumeMeter::VolumeMeter(QWidget *parent, obs_source_t *source)
 		updateTimer = new QTimer(qApp);
 		updateTimer->setTimerType(Qt::PreciseTimer);
 		connect(updateTimer, &QTimer::timeout, qApp, &VolumeMeter::onSharedTimerTick);
+		connect(App(), &OBSApp::LowResourceModeChanged, qApp, [](bool) { VolumeMeter::updateSharedTimer(); });
 	}
 
 	meters.append(this);
@@ -496,10 +498,13 @@ void VolumeMeter::updateSharedTimer()
 		}
 		fastTimerRunning.store(false, std::memory_order_release);
 	} else if (anyFast) {
-		if (!updateTimer->isActive() || updateTimer->interval() != FAST_METER_INTERVAL_MS ||
-		    updateTimer->timerType() != Qt::PreciseTimer) {
-			updateTimer->setTimerType(Qt::PreciseTimer);
-			updateTimer->start(FAST_METER_INTERVAL_MS);
+		const bool lowRes = App()->IsLowResourceMode();
+		const int activeInterval = lowRes ? LOW_RES_METER_INTERVAL_MS : FAST_METER_INTERVAL_MS;
+		const Qt::TimerType activeTimerType = lowRes ? Qt::CoarseTimer : Qt::PreciseTimer;
+		if (!updateTimer->isActive() || updateTimer->interval() != activeInterval ||
+		    updateTimer->timerType() != activeTimerType) {
+			updateTimer->setTimerType(activeTimerType);
+			updateTimer->start(activeInterval);
 		}
 		fastTimerRunning.store(true, std::memory_order_release);
 	} else {
@@ -770,8 +775,8 @@ inline void VolumeMeter::calculateBallisticsForChannel(int channelNr, uint64_t t
 		// A VU meter will integrate to the new value to 99% in 300 ms.
 		// The calculation here is very simplified and is more accurate
 		// with higher frame-rate.
-		float attack = float((currentMagnitude[channelNr] - displayMagnitude[channelNr]) *
-				     (timeSinceLastRedraw / magnitudeIntegrationTime) * 0.99);
+		qreal factor = std::min((timeSinceLastRedraw / magnitudeIntegrationTime) * 0.99, 1.0);
+		float attack = float((currentMagnitude[channelNr] - displayMagnitude[channelNr]) * factor);
 		displayMagnitude[channelNr] =
 			std::clamp(displayMagnitude[channelNr] + attack, (float)minimumLevel, 0.f);
 	}

@@ -18,6 +18,14 @@ class OBSQTDisplay : public QWidget {
 	QPointer<QWidget> watchedWindow;
 
 	void WatchTopLevelWindow();
+	void RegisterDisplay();
+	void UnregisterDisplay();
+	void MarkDisplayDirty();
+	void ReleaseDisplay();
+
+	static void SyncThrottleCallback();
+	static void OnLowResourceModeChanged(bool enabled);
+	static void ThrottleTickCallback(void *param, float seconds);
 
 protected:
 	virtual void paintEvent(QPaintEvent *event) override;
@@ -51,11 +59,7 @@ public:
 	void SetDisplayBackgroundColor(const QColor &color);
 	void UpdateDisplayBackgroundColor();
 	void CreateDisplay();
-	void DestroyDisplay()
-	{
-		display = nullptr;
-		destroying = true;
-	};
+	void DestroyDisplay();
 
 	void OnMove();
 	void OnDisplayChange();

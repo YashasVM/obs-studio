@@ -1,5 +1,6 @@
 #include "OBSQTDisplay.hpp"
 
+#include <OBSApp.hpp>
 #include <utility/display-helpers.hpp>
 #include <utility/SurfaceEventFilter.hpp>
 
@@ -18,7 +19,33 @@
 #include <Windows.h>
 #endif
 
+#include <mutex>
+#include <vector>
+
 #include "moc_OBSQTDisplay.cpp"
+
+namespace {
+/* Target ~10 fps in low resource mode: 95 ms catches every 3rd frame at 30 fps
+ * (100 ms) and every 6th frame at 60 fps (100 ms) without slipping to 7.5 fps. */
+constexpr float kLowResDisplayIntervalSec = 0.095f;
+
+struct DisplayThrottleEntry {
+	OBSQTDisplay *widget = nullptr;
+	obs_display_t *display = nullptr;
+	bool userEnabled = true;
+	bool surfaceVisible = false;
+	bool dirty = true;
+	float accumSec = 0.0f;
+};
+
+/* Protects displayRegistry across the Qt GUI thread and libobs graphics thread. */
+std::mutex displayRegistryMutex;
+std::vector<DisplayThrottleEntry> displayRegistry;
+
+/* Owned exclusively by the Qt GUI thread. */
+bool tickCallbackRegistered = false;
+bool lowResSignalConnected = false;
+} // namespace
 
 static inline long long color_to_int(const QColor &color)
 {
@@ -75,7 +102,7 @@ OBSQTDisplay::OBSQTDisplay(QWidget *parent, Qt::WindowFlags flags) : QWidget(par
 	auto windowVisible = [this](bool visible) {
 		if (!visible) {
 #if !defined(_WIN32) && !defined(__APPLE__)
-			display = nullptr;
+			ReleaseDisplay();
 #else
 			UpdateDisplayVisibility();
 #endif
@@ -87,6 +114,7 @@ OBSQTDisplay::OBSQTDisplay(QWidget *parent, Qt::WindowFlags flags) : QWidget(par
 		} else {
 			QSize size = GetPixelSize(this);
 			obs_display_resize(display, size.width(), size.height());
+			MarkDisplayDirty();
 			UpdateDisplayVisibility();
 		}
 	};
@@ -109,7 +137,163 @@ OBSQTDisplay::~OBSQTDisplay()
 	if (watchedWindow) {
 		watchedWindow->removeEventFilter(this);
 	}
+	ReleaseDisplay();
+}
+
+void OBSQTDisplay::DestroyDisplay()
+{
+	ReleaseDisplay();
+	destroying = true;
+}
+
+void OBSQTDisplay::RegisterDisplay()
+{
+	if (!display) {
+		return;
+	}
+
+	if (!lowResSignalConnected && App()) {
+		lowResSignalConnected = true;
+		connect(App(), &OBSApp::LowResourceModeChanged, qApp, &OBSQTDisplay::OnLowResourceModeChanged);
+	}
+
+	bool visible = IsDisplaySurfaceVisible();
+	{
+		std::lock_guard<std::mutex> lock(displayRegistryMutex);
+		bool found = false;
+		for (DisplayThrottleEntry &entry : displayRegistry) {
+			if (entry.widget == this) {
+				entry.display = display;
+				entry.userEnabled = displayEnabled;
+				entry.surfaceVisible = visible;
+				entry.dirty = true;
+				entry.accumSec = 0.0f;
+				found = true;
+				break;
+			}
+		}
+		if (!found) {
+			displayRegistry.push_back({this, display, displayEnabled, visible, true, 0.0f});
+		}
+	}
+
+	SyncThrottleCallback();
+}
+
+void OBSQTDisplay::UnregisterDisplay()
+{
+	{
+		std::lock_guard<std::mutex> lock(displayRegistryMutex);
+		for (auto it = displayRegistry.begin(); it != displayRegistry.end(); ++it) {
+			if (it->widget == this) {
+				displayRegistry.erase(it);
+				break;
+			}
+		}
+	}
+
+	SyncThrottleCallback();
+}
+
+void OBSQTDisplay::ReleaseDisplay()
+{
+	if (!display) {
+		return;
+	}
+
+	UnregisterDisplay();
 	display = nullptr;
+}
+
+void OBSQTDisplay::MarkDisplayDirty()
+{
+	if (!display) {
+		return;
+	}
+
+	std::lock_guard<std::mutex> lock(displayRegistryMutex);
+	for (DisplayThrottleEntry &entry : displayRegistry) {
+		if (entry.widget == this) {
+			entry.dirty = true;
+			break;
+		}
+	}
+}
+
+void OBSQTDisplay::SyncThrottleCallback()
+{
+	bool hasDisplays = false;
+	{
+		std::lock_guard<std::mutex> lock(displayRegistryMutex);
+		hasDisplays = !displayRegistry.empty();
+	}
+
+	bool wantCallback = hasDisplays && App() && App()->IsLowResourceMode() && obs_initialized();
+
+	if (wantCallback && !tickCallbackRegistered) {
+		{
+			std::lock_guard<std::mutex> lock(displayRegistryMutex);
+			for (DisplayThrottleEntry &entry : displayRegistry) {
+				entry.dirty = true;
+				entry.accumSec = 0.0f;
+			}
+		}
+		obs_add_tick_callback(OBSQTDisplay::ThrottleTickCallback, nullptr);
+		tickCallbackRegistered = true;
+	} else if (!wantCallback && tickCallbackRegistered) {
+		if (obs_initialized()) {
+			obs_remove_tick_callback(OBSQTDisplay::ThrottleTickCallback, nullptr);
+		}
+		tickCallbackRegistered = false;
+
+		std::lock_guard<std::mutex> lock(displayRegistryMutex);
+		for (DisplayThrottleEntry &entry : displayRegistry) {
+			if (entry.display) {
+				obs_display_set_enabled(entry.display, entry.userEnabled && entry.surfaceVisible);
+			}
+		}
+	}
+}
+
+void OBSQTDisplay::OnLowResourceModeChanged(bool)
+{
+	SyncThrottleCallback();
+}
+
+void OBSQTDisplay::ThrottleTickCallback(void *, float seconds)
+{
+	std::lock_guard<std::mutex> lock(displayRegistryMutex);
+	bool drewNonDirtyThisFrame = false;
+
+	for (DisplayThrottleEntry &entry : displayRegistry) {
+		if (!entry.display) {
+			continue;
+		}
+
+		const bool wantActive = entry.userEnabled && entry.surfaceVisible;
+		if (!wantActive) {
+			entry.accumSec = 0.0f;
+			entry.dirty = false;
+			obs_display_set_enabled(entry.display, false);
+			continue;
+		}
+
+		entry.accumSec += seconds;
+		bool drawThisFrame = false;
+		if (entry.dirty) {
+			drawThisFrame = true;
+		} else if (entry.accumSec >= kLowResDisplayIntervalSec && !drewNonDirtyThisFrame) {
+			drawThisFrame = true;
+			drewNonDirtyThisFrame = true;
+		}
+
+		if (drawThisFrame) {
+			entry.accumSec = 0.0f;
+			entry.dirty = false;
+		}
+
+		obs_display_set_enabled(entry.display, drawThisFrame);
+	}
 }
 
 void OBSQTDisplay::WatchTopLevelWindow()
@@ -148,7 +332,27 @@ void OBSQTDisplay::UpdateDisplayVisibility()
 	if (!display) {
 		return;
 	}
-	obs_display_set_enabled(display, displayEnabled && IsDisplaySurfaceVisible());
+
+	bool visible = IsDisplaySurfaceVisible();
+	{
+		std::lock_guard<std::mutex> lock(displayRegistryMutex);
+		for (DisplayThrottleEntry &entry : displayRegistry) {
+			if (entry.widget == this) {
+				bool wasActive = entry.userEnabled && entry.surfaceVisible;
+				bool nowActive = displayEnabled && visible;
+				entry.userEnabled = displayEnabled;
+				entry.surfaceVisible = visible;
+				if (nowActive && !wasActive) {
+					entry.dirty = true;
+				}
+				break;
+			}
+		}
+	}
+
+	if (!tickCallbackRegistered) {
+		obs_display_set_enabled(display, displayEnabled && visible);
+	}
 }
 
 QColor OBSQTDisplay::GetDisplayBackgroundColor() const
@@ -198,6 +402,7 @@ void OBSQTDisplay::CreateDisplay()
 	}
 
 	display = obs_display_create(&info, backgroundColor);
+	RegisterDisplay();
 	UpdateDisplayVisibility();
 
 	emit DisplayCreated(this);
@@ -286,6 +491,7 @@ void OBSQTDisplay::resizeEvent(QResizeEvent *event)
 	if (isVisible() && display) {
 		QSize size = GetPixelSize(this);
 		obs_display_resize(display, size.width(), size.height());
+		MarkDisplayDirty();
 	}
 
 	emit DisplayResized();

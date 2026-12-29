@@ -69,6 +69,7 @@ extern bool multi;
 extern bool disable_3p_plugins;
 extern bool opt_disable_updater;
 extern bool opt_disable_missing_files_check;
+extern bool opt_low_resource;
 extern string opt_starting_collection;
 extern string opt_starting_profile;
 
@@ -376,6 +377,7 @@ bool OBSApp::InitGlobalLocationDefaults()
 void OBSApp::InitUserConfigDefaults()
 {
 	config_set_default_bool(userConfig, "General", "ConfirmOnExit", true);
+	config_set_default_bool(userConfig, "General", "LowResourceMode", false);
 
 	config_set_default_string(userConfig, "General", "HotkeyFocusType", "NeverDisableHotkeys");
 
@@ -1334,6 +1336,12 @@ bool OBSApp::OBSInit()
 	blog(LOG_INFO, "Qt Version: %s (runtime), %s (compiled)", qVersion(), QT_VERSION_STR);
 	blog(LOG_INFO, "Portable mode: %s", portable_mode ? "true" : "false");
 
+	lowResourceMode.store(opt_low_resource || config_get_bool(userConfig, "General", "LowResourceMode"),
+			      std::memory_order_relaxed);
+	if (IsLowResourceMode()) {
+		blog(LOG_INFO, "Low resource mode enabled");
+	}
+
 	if (safe_mode) {
 		blog(LOG_WARNING, "Safe Mode enabled.");
 	} else if (disable_3p_plugins) {
@@ -1411,6 +1419,15 @@ bool OBSApp::IsUpdaterDisabled()
 bool OBSApp::IsMissingFilesCheckDisabled()
 {
 	return opt_disable_missing_files_check;
+}
+
+void OBSApp::SetLowResourceMode(bool enable)
+{
+	bool prev = lowResourceMode.exchange(enable, std::memory_order_relaxed);
+	if (prev != enable) {
+		blog(LOG_INFO, "Low resource mode %s", enable ? "enabled" : "disabled");
+		emit LowResourceModeChanged(enable);
+	}
 }
 
 #ifdef __APPLE__
