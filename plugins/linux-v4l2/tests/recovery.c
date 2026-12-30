@@ -171,25 +171,39 @@ static void test_software(void)
 static void test_hardware(void)
 {
 	const uint64_t second = 1000000000ULL;
-	struct v4l2_gpu_input input = {0};
+	struct v4l2_gpu_input input = {.lock = PTHREAD_MUTEX_INITIALIZER};
+	struct hardware_health health = {.errors = 4};
 	uint64_t now = 100 * second;
 
-	assert(!hardware_failed(&input, true, 60 * second, now));
-	assert(!hardware_failed(&input, false, 0, now) && !input.force_software);
-	assert(hardware_failed(&input, false, 0, now) && input.force_software);
+	hardware_decoded(&input, 0, &health, now);
+	assert(input.hardware_worked && !health.errors);
+	assert(!hardware_failed(&input, now));
+	assert(!hardware_failed(&input, now) && !input.force_software);
+	assert(hardware_failed(&input, now) && input.force_software);
 	assert(!hardware_retry_due(&input, now + 9 * second) && input.force_software);
 	now += 10 * second;
 	assert(hardware_retry_due(&input, now) && !input.force_software);
-	assert(hardware_failed(&input, false, 0, now));
+	assert(hardware_failed(&input, now));
 	assert(!hardware_retry_due(&input, now + 19 * second) && hardware_retry_due(&input, now + 20 * second));
 	for (int i = 0; i < 20; i++)
-		assert(hardware_failed(&input, false, 0, now));
+		assert(hardware_failed(&input, now));
 	assert(!hardware_retry_due(&input, now + 159 * second) && hardware_retry_due(&input, now + 160 * second));
-	assert(!hardware_failed(&input, true, 30 * second, now) && !input.force_software);
 
-	input = (struct v4l2_gpu_input){0};
+	health = (struct hardware_health){0};
+	hardware_decoded(&input, 0, &health, now);
+	hardware_decoded(&input, 0, &health, now + 29 * second);
+	assert(input.decode_failures);
+	hardware_decoded(&input, 0, &health, now + 30 * second);
+	assert(!hardware_failed(&input, now) && !input.force_software);
+
+	/* Settings changed while the frame was decoded. */
+	input = (struct v4l2_gpu_input){.lock = PTHREAD_MUTEX_INITIALIZER, .generation = 1};
+	health = (struct hardware_health){0};
+	hardware_decoded(&input, 0, &health, now);
+	assert(!input.hardware_worked);
+
 	for (int i = 0; i < 7; i++)
-		hardware_failed(&input, false, 0, now);
+		hardware_failed(&input, now);
 	assert(input.force_software && !hardware_retry_due(&input, UINT64_MAX));
 	puts("PASS VAAPI restart, timed retry, and permanent fallback when it never worked");
 }

@@ -164,13 +164,39 @@ static int restart_backoff_ms(unsigned int failures)
 	return delay > 2000 ? 2000 : delay;
 }
 
+/* VAAPI decoding in the current stream. */
+struct hardware_health {
+	unsigned int errors; /* Consecutive. */
+	uint64_t first_frame_ns;
+	bool stable;
+};
+
+/* Remember a VAAPI frame. Earlier failures no longer count after 30 seconds. */
+static void hardware_decoded(struct v4l2_gpu_input *input, uint64_t generation, struct hardware_health *health,
+			     uint64_t now_ns)
+{
+	const bool first = !health->first_frame_ns;
+	const bool stable = !first && !health->stable && now_ns - health->first_frame_ns >= 30000000000ULL;
+	health->errors = 0;
+	if (!first && !stable)
+		return;
+
+	if (first)
+		health->first_frame_ns = now_ns;
+	health->stable = stable;
+	pthread_mutex_lock(&input->lock);
+	if (input->generation == generation) {
+		input->hardware_worked = true;
+		if (stable)
+			input->decode_failures = 0;
+	}
+	pthread_mutex_unlock(&input->lock);
+}
+
 /* A capture stick can send damaged frames while its HDMI signal changes. VAAPI itself still works then, so restart it
  * at once and use software decoding only while the damage continues. Stop retrying if VAAPI has never decoded a frame. */
-static bool hardware_failed(struct v4l2_gpu_input *input, bool worked, uint64_t worked_ns, uint64_t now_ns)
+static bool hardware_failed(struct v4l2_gpu_input *input, uint64_t now_ns)
 {
-	input->hardware_worked |= worked;
-	if (worked_ns >= 30000000000ULL)
-		input->decode_failures = 0;
 	const unsigned int failures = input->decode_failures++;
 	if (failures < 2)
 		return false;
@@ -784,7 +810,7 @@ static int receive_latest(struct v4l2_decoder *decoder, AVFrame **newest)
 
 static bool read_capture(struct v4l2_gpu_input *input, uint64_t generation, int dev,
 			 const struct v4l2_buffer_data *buffers, const struct capture_settings *settings,
-			 struct v4l2_decoder *decoder, struct software_conversion *conversion, unsigned int *hardware_errors,
+			 struct v4l2_decoder *decoder, struct software_conversion *conversion, struct hardware_health *hardware,
 			 bool *software_logged, bool *got_good_frame, bool *force_software_now,
 			 struct v4l2_capture_clock *clock)
 {
@@ -817,7 +843,7 @@ static bool read_capture(struct v4l2_gpu_input *input, uint64_t generation, int 
 	const int decoded = sent < 0 ? sent : receive_latest(decoder, &newest);
 	if (!newest) {
 		if (decoded != AVERROR(EAGAIN) && decoder->context->hw_device_ctx)
-			return ++*hardware_errors < 5;
+			return ++hardware->errors < 5;
 		return true;
 	}
 
@@ -835,9 +861,12 @@ static bool read_capture(struct v4l2_gpu_input *input, uint64_t generation, int 
 
 	if (newest->format == AV_PIX_FMT_VAAPI && !sync_surface(newest)) {
 		av_frame_free(&newest);
-		return ++*hardware_errors < 5;
+		return ++hardware->errors < 5;
 	}
-	*hardware_errors = 0;
+	if (newest->format == AV_PIX_FMT_VAAPI)
+		hardware_decoded(input, generation, hardware, (uint64_t)dq_ns);
+	else
+		hardware->errors = 0;
 
 	const int64_t frame_capture_ns = newest->pts != AV_NOPTS_VALUE ? newest->pts : capture_ns;
 	if (newest->format != AV_PIX_FMT_VAAPI) {
@@ -898,11 +927,9 @@ static enum stream_exit capture_stream(struct v4l2_gpu_input *input, struct capt
 	};
 	if (numerator > 0 && denominator > 0)
 		clock.nominal_period_ns = clock.period_ns;
-	unsigned int hardware_errors = 0;
+	struct hardware_health hardware = {0};
 	bool software_logged = false;
 	bool force_software_now = false;
-	bool retry_hardware = false;
-	const uint64_t started_ns = os_gettime_ns();
 
 	while (stream_current(input, generation)) {
 		const enum capture_event result = wait_capture(input, dev, timeout);
@@ -919,12 +946,12 @@ static enum stream_exit capture_stream(struct v4l2_gpu_input *input, struct capt
 		if (result == CAPTURE_LOST || (result == CAPTURE_TIMEOUT && settings->auto_reset))
 			break;
 		if (result == CAPTURE_READY &&
-		    !read_capture(input, generation, dev, &buffers, settings, &decoder, &conversion, &hardware_errors,
+		    !read_capture(input, generation, dev, &buffers, settings, &decoder, &conversion, &hardware,
 				  &software_logged, got_good_frame, &force_software_now, &clock))
 			break;
 		if (force_software) {
 			pthread_mutex_lock(&input->lock);
-			retry_hardware = input->generation == generation && hardware_retry_due(input, os_gettime_ns());
+			const bool retry_hardware = input->generation == generation && hardware_retry_due(input, os_gettime_ns());
 			pthread_mutex_unlock(&input->lock);
 			if (retry_hardware) {
 				blog(LOG_INFO, "Trying VAAPI decoding again");
@@ -935,20 +962,19 @@ static enum stream_exit capture_stream(struct v4l2_gpu_input *input, struct capt
 	}
 	v4l2_stop_capture(dev);
 
-	if (force_software_now || hardware_errors >= 5) {
+	if (force_software_now || hardware.errors >= 5) {
 		bool software = true;
-		const uint64_t now_ns = os_gettime_ns();
 		pthread_mutex_lock(&input->lock);
 		if (input->generation == generation) {
 			if (force_software_now) {
 				input->force_software = true;
 				input->retry_hardware_ns = 0;
 			} else {
-				software = hardware_failed(input, *got_good_frame, now_ns - started_ns, now_ns);
+				software = hardware_failed(input, os_gettime_ns());
 			}
 		}
 		pthread_mutex_unlock(&input->lock);
-		if (hardware_errors >= 5)
+		if (hardware.errors >= 5)
 			blog(LOG_WARNING, "VAAPI repeatedly failed to decode or synchronize frames, %s",
 			     software ? "using software decoding for now" : "restarting it");
 		exit_reason = STREAM_EXIT_RESTART_NOW;
