@@ -168,8 +168,35 @@ static void test_software(void)
 	puts("PASS setup backoff and recovery, range overrides, and interlaced software conversion");
 }
 
+static void test_hardware(void)
+{
+	const uint64_t second = 1000000000ULL;
+	struct v4l2_gpu_input input = {0};
+	uint64_t now = 100 * second;
+
+	assert(!hardware_failed(&input, true, 60 * second, now));
+	assert(!hardware_failed(&input, false, 0, now) && !input.force_software);
+	assert(hardware_failed(&input, false, 0, now) && input.force_software);
+	assert(!hardware_retry_due(&input, now + 9 * second) && input.force_software);
+	now += 10 * second;
+	assert(hardware_retry_due(&input, now) && !input.force_software);
+	assert(hardware_failed(&input, false, 0, now));
+	assert(!hardware_retry_due(&input, now + 19 * second) && hardware_retry_due(&input, now + 20 * second));
+	for (int i = 0; i < 20; i++)
+		assert(hardware_failed(&input, false, 0, now));
+	assert(!hardware_retry_due(&input, now + 159 * second) && hardware_retry_due(&input, now + 160 * second));
+	assert(!hardware_failed(&input, true, 30 * second, now) && !input.force_software);
+
+	input = (struct v4l2_gpu_input){0};
+	for (int i = 0; i < 7; i++)
+		hardware_failed(&input, false, 0, now);
+	assert(input.force_software && !hardware_retry_due(&input, UINT64_MAX));
+	puts("PASS VAAPI restart, timed retry, and permanent fallback when it never worked");
+}
+
 int main(void)
 {
+	test_hardware();
 	test_modes();
 	test_software();
 	return 0;
