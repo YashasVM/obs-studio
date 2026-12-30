@@ -264,22 +264,38 @@ static inline int64_t get_estimated_duration(struct mp_decode *d, int64_t last_p
 	}
 }
 
-/* Reuse the last software frame when it fits. Large new buffers cost many page faults for every frame. */
-static void prepare_sw_frame(struct mp_decode *d)
+/* Copies a hardware frame into sw_frame, and reuses its buffer when it fits. Large new buffers cost many page faults
+ * for every frame. Buffers have the size of the hardware surfaces, which can be larger than the picture. */
+static int transfer_hw_frame(struct mp_decode *d)
 {
 	AVFrame *const sw = d->sw_frame;
+	const AVFrame *const hw = d->hw_frame;
+	const AVHWFramesContext *const ctx = hw->hw_frames_ctx ? (const AVHWFramesContext *)hw->hw_frames_ctx->data
+							       : NULL;
 
-	if (!sw->buf[0] || sw->width != d->hw_frame->width || sw->height != d->hw_frame->height ||
-	    !d->hw_frame->hw_frames_ctx || !av_frame_is_writable(sw) ||
-	    ((AVHWFramesContext *)d->hw_frame->hw_frames_ctx->data)->sw_format != sw->format) {
+	if (ctx && sw->buf[0] && sw->format == ctx->sw_format && d->sw_buf_width == ctx->width &&
+	    d->sw_buf_height == ctx->height && av_frame_is_writable(sw)) {
+		sw->width = ctx->width;
+		sw->height = ctx->height;
+		/* av_frame_copy_props() adds to these. */
+		while (sw->nb_side_data)
+			av_frame_remove_side_data(sw, sw->side_data[0]->type);
+		av_dict_free(&sw->metadata);
+	} else {
 		av_frame_unref(sw);
-		return;
+		d->sw_buf_width = ctx ? ctx->width : 0;
+		d->sw_buf_height = ctx ? ctx->height : 0;
 	}
 
-	/* av_frame_copy_props() adds to these. */
-	while (sw->nb_side_data)
-		av_frame_remove_side_data(sw, sw->side_data[0]->type);
-	av_dict_free(&sw->metadata);
+	const int err = av_hwframe_transfer_data(sw, hw, 0);
+	if (err < 0) {
+		av_frame_unref(sw);
+		return err;
+	}
+
+	sw->width = hw->width;
+	sw->height = hw->height;
+	return av_frame_copy_props(sw, hw);
 }
 
 static int decode_packet(struct mp_decode *d, int *got_frame)
@@ -322,13 +338,7 @@ static int decode_packet(struct mp_decode *d, int *got_frame)
 			return ret;
 		}
 
-		prepare_sw_frame(d);
-
-		int err = av_hwframe_transfer_data(d->sw_frame, d->hw_frame, 0);
-		if (err == 0) {
-			err = av_frame_copy_props(d->sw_frame, d->hw_frame);
-		}
-		if (err) {
+		if (transfer_hw_frame(d) < 0) {
 			ret = 0;
 			*got_frame = false;
 		}
