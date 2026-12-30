@@ -52,6 +52,8 @@ struct mp_decode {
 	int64_t next_pts;
 	AVFrame *in_frame;
 	AVFrame *sw_frame;
+	int sw_buf_width;
+	int sw_buf_height;
 	AVFrame *hw_frame;
 	AVFrame *frame;
 	enum AVPixelFormat hw_format;

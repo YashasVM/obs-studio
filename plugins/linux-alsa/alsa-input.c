@@ -44,14 +44,13 @@ struct alsa_data {
 
 	/* user settings */
 	char *device;
+	unsigned int requested_rate;
 
 	/* pthread */
-	pthread_t listen_thread;
-	pthread_t reopen_thread;
+	pthread_t capture_thread;
+	bool capturing;
+	bool open_failed;
 	os_event_t *abort_event;
-	volatile bool listen;
-	volatile bool reopen;
-	volatile bool shutdown;
 
 	/* alsa */
 	snd_pcm_t *handle;
@@ -94,14 +93,13 @@ struct obs_source_info alsa_input_capture = {
 	.icon_type = OBS_ICON_TYPE_AUDIO_INPUT,
 };
 
-static bool _alsa_try_open(struct alsa_data *);
+static void _alsa_start(struct alsa_data *);
+static void _alsa_stop(struct alsa_data *);
 static bool _alsa_open(struct alsa_data *);
 static void _alsa_close(struct alsa_data *);
 static bool _alsa_configure(struct alsa_data *);
-static void _alsa_start_reopen(struct alsa_data *);
-static void _alsa_stop_reopen(struct alsa_data *);
-static void *_alsa_listen(void *);
-static void *_alsa_reopen(void *);
+static void _alsa_listen(struct alsa_data *);
+static void *_alsa_capture_thread(void *);
 
 static enum audio_format _alsa_to_obs_audio_format(snd_pcm_format_t);
 static enum speaker_layout _alsa_channels_to_obs_speakers(unsigned int);
@@ -120,11 +118,7 @@ void *alsa_create(obs_data_t *settings, obs_source_t *source)
 	data->device = NULL;
 	data->first_ts = 0;
 	data->handle = NULL;
-	data->listen = false;
-	data->reopen = false;
-	data->shutdown = false;
-	data->listen_thread = 0;
-	data->reopen_thread = 0;
+	data->capturing = false;
 
 	const char *device = obs_data_get_string(settings, "device_id");
 
@@ -132,7 +126,7 @@ void *alsa_create(obs_data_t *settings, obs_source_t *source)
 		device = obs_data_get_string(settings, "custom_pcm");
 
 	data->device = bstrdup(device);
-	data->rate = obs_data_get_int(settings, "rate");
+	data->requested_rate = (unsigned int)obs_data_get_int(settings, "rate");
 
 	if (os_event_init(&data->abort_event, OS_EVENT_TYPE_MANUAL) != 0) {
 		blog(LOG_ERROR, "Abort event creation failed!");
@@ -140,7 +134,7 @@ void *alsa_create(obs_data_t *settings, obs_source_t *source)
 	}
 
 #if !SHUTDOWN_ON_DEACTIVATE
-	_alsa_try_open(data);
+	_alsa_start(data);
 #endif
 	return data;
 
@@ -156,10 +150,7 @@ void alsa_destroy(void *vptr)
 {
 	struct alsa_data *data = vptr;
 
-	os_atomic_set_bool(&data->shutdown, true);
-
-	if (data->handle)
-		_alsa_close(data);
+	_alsa_stop(data);
 
 	os_event_destroy(data->abort_event);
 	bfree(data->device);
@@ -172,15 +163,14 @@ void alsa_activate(void *vptr)
 	struct alsa_data *data = vptr;
 
 	data->active = true;
-	_alsa_try_open(data);
+	_alsa_start(data);
 }
 
 void alsa_deactivate(void *vptr)
 {
 	struct alsa_data *data = vptr;
 
-	_alsa_stop_reopen(data);
-	_alsa_close(data);
+	_alsa_stop(data);
 	data->active = false;
 }
 #endif
@@ -190,38 +180,29 @@ void alsa_update(void *vptr, obs_data_t *settings)
 	struct alsa_data *data = vptr;
 	const char *device;
 	unsigned int rate;
-	bool reset = false;
 
 	device = obs_data_get_string(settings, "device_id");
 
 	if (strcmp(device, "__custom__") == 0)
 		device = obs_data_get_string(settings, "custom_pcm");
 
-	if (strcmp(data->device, device) != 0) {
-		bfree(data->device);
-		data->device = bstrdup(device);
-		reset = true;
-	}
+	rate = (unsigned int)obs_data_get_int(settings, "rate");
 
-	rate = obs_data_get_int(settings, "rate");
-	if (data->rate != rate) {
-		data->rate = rate;
-		reset = true;
-	}
+	if (strcmp(data->device, device) == 0 && data->requested_rate == rate)
+		return;
+
+	/* The capture thread reads these settings. */
+	_alsa_stop(data);
+
+	bfree(data->device);
+	data->device = bstrdup(device);
+	data->requested_rate = rate;
+	data->open_failed = false;
 
 #if SHUTDOWN_ON_DEACTIVATE
-	if (reset && data->handle)
-		_alsa_close(data);
-
-	if (data->active && !data->handle)
-		_alsa_try_open(data);
-#else
-	if (reset) {
-		if (data->handle)
-			_alsa_close(data);
-		_alsa_try_open(data);
-	}
+	if (data->active)
 #endif
+		_alsa_start(data);
 }
 
 const char *alsa_get_name(void *unused)
@@ -342,34 +323,48 @@ obs_properties_t *alsa_get_properties(void *unused)
 
 /*****************************************************************************/
 
-bool _alsa_try_open(struct alsa_data *data)
+void _alsa_start(struct alsa_data *data)
 {
-	_alsa_stop_reopen(data);
+	if (data->capturing)
+		return;
 
-	if (os_atomic_load_bool(&data->shutdown))
-		return false;
+	os_event_reset(data->abort_event);
 
-	if (_alsa_open(data))
-		return true;
+	int err = pthread_create(&data->capture_thread, NULL, _alsa_capture_thread, data);
+	if (err) {
+		blog(LOG_ERROR, "Failed to create capture thread for device '%s'.", data->device);
+		return;
+	}
 
-	_alsa_start_reopen(data);
+	data->capturing = true;
+}
 
-	return false;
+void _alsa_stop(struct alsa_data *data)
+{
+	if (!data->capturing)
+		return;
+
+	os_event_signal(data->abort_event);
+	pthread_join(data->capture_thread, NULL);
+	data->capturing = false;
 }
 
 bool _alsa_open(struct alsa_data *data)
 {
-	if (os_atomic_load_bool(&data->shutdown))
-		return false;
-
-	pthread_attr_t attr;
 	int err;
 
-	err = snd_pcm_open(&data->handle, data->device, SND_PCM_STREAM_CAPTURE, 0);
+	/* Non-blocking, so that a stalled device cannot delay stopping. */
+	err = snd_pcm_open(&data->handle, data->device, SND_PCM_STREAM_CAPTURE, SND_PCM_NONBLOCK);
 	if (err < 0) {
-		blog(LOG_ERROR, "Failed to open '%s': %s", data->device, snd_strerror(err));
+		data->handle = NULL;
+		/* Opening is retried every few seconds, so report this only once. */
+		if (!data->open_failed)
+			blog(LOG_ERROR, "Failed to open '%s': %s", data->device, snd_strerror(err));
+		data->open_failed = true;
 		return false;
 	}
+
+	data->open_failed = false;
 
 	if (!_alsa_configure(data))
 		goto cleanup;
@@ -387,19 +382,6 @@ bool _alsa_open(struct alsa_data *data)
 		goto cleanup;
 	}
 
-	/* create capture thread */
-
-	pthread_attr_init(&attr);
-	pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_JOINABLE);
-
-	err = pthread_create(&data->listen_thread, &attr, _alsa_listen, data);
-	if (err) {
-		pthread_attr_destroy(&attr);
-		blog(LOG_ERROR, "Failed to create capture thread for device '%s'.", data->device);
-		goto cleanup;
-	}
-
-	pthread_attr_destroy(&attr);
 	return true;
 
 cleanup:
@@ -409,12 +391,6 @@ cleanup:
 
 void _alsa_close(struct alsa_data *data)
 {
-	if (data->listen_thread) {
-		os_atomic_set_bool(&data->listen, false);
-		pthread_join(data->listen_thread, NULL);
-		data->listen_thread = 0;
-	}
-
 	if (data->handle) {
 		snd_pcm_drop(data->handle);
 		snd_pcm_close(data->handle);
@@ -470,6 +446,7 @@ bool _alsa_configure(struct alsa_data *data)
 		return false;
 	}
 
+	data->rate = data->requested_rate;
 	err = snd_pcm_hw_params_set_rate_near(data->handle, hwparams, &data->rate, 0);
 	if (err < 0) {
 		blog(LOG_ERROR, "snd_pcm_hw_params_set_rate_near failed: %s", snd_strerror(err));
@@ -509,70 +486,41 @@ bool _alsa_configure(struct alsa_data *data)
 	return true;
 }
 
-void _alsa_start_reopen(struct alsa_data *data)
+/* Returns when capture is stopped or the device fails, for example because it was unplugged. */
+void _alsa_listen(struct alsa_data *data)
 {
-	if (os_atomic_load_bool(&data->shutdown))
-		return;
-
-	pthread_attr_t attr;
-	int err;
-
-	if (os_atomic_load_bool(&data->reopen))
-		return;
-
-	pthread_attr_init(&attr);
-	pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_JOINABLE);
-
-	err = pthread_create(&data->reopen_thread, &attr, _alsa_reopen, data);
-	if (err) {
-		blog(LOG_ERROR, "Failed to create reopen thread for device '%s'.", data->device);
-	}
-
-	pthread_attr_destroy(&attr);
-}
-
-void _alsa_stop_reopen(struct alsa_data *data)
-{
-	if (os_atomic_load_bool(&data->reopen))
-		os_event_signal(data->abort_event);
-
-	if (data->reopen_thread) {
-		pthread_join(data->reopen_thread, NULL);
-		data->reopen_thread = 0;
-	}
-
-	os_event_reset(data->abort_event);
-}
-
-void *_alsa_listen(void *attr)
-{
-	struct alsa_data *data = attr;
-	struct obs_source_audio out;
-
-	blog(LOG_DEBUG, "Capture thread started.");
+	struct obs_source_audio out = {0};
 
 	out.data[0] = data->buffer;
 	out.format = _alsa_to_obs_audio_format(data->format);
 	out.speakers = _alsa_channels_to_obs_speakers(data->channels);
 	out.samples_per_sec = data->rate;
 
-	os_atomic_set_bool(&data->listen, true);
+	data->first_ts = 0;
 
-	do {
+	while (os_event_try(data->abort_event) == EAGAIN) {
 		snd_pcm_sframes_t frames = snd_pcm_readi(data->handle, data->buffer, data->period_size);
 
-		if (!os_atomic_load_bool(&data->listen))
-			break;
-
-		if (frames <= 0) {
-			frames = snd_pcm_recover(data->handle, frames, 0);
-			if (frames <= 0) {
-				snd_pcm_wait(data->handle, 100);
+		if (frames == -EAGAIN || frames == 0) {
+			int err = snd_pcm_wait(data->handle, 100);
+			if (err >= 0)
 				continue;
-			}
+			frames = err;
 		}
 
-		out.frames = frames;
+		if (frames < 0) {
+			int err = snd_pcm_recover(data->handle, (int)frames, 1);
+			/* Capture has to be started again after an overrun, but not after a resume. */
+			if (err >= 0 && snd_pcm_state(data->handle) == SND_PCM_STATE_PREPARED)
+				err = snd_pcm_start(data->handle);
+			if (err < 0) {
+				blog(LOG_WARNING, "Lost '%s': %s", data->device, snd_strerror(err));
+				return;
+			}
+			continue;
+		}
+
+		out.frames = (uint32_t)frames;
 		out.timestamp = os_gettime_ns() - util_mul_div64(frames, NSEC_PER_SEC, data->rate);
 
 		if (!data->first_ts)
@@ -580,36 +528,31 @@ void *_alsa_listen(void *attr)
 
 		if (out.timestamp > data->first_ts)
 			obs_source_output_audio(data->source, &out);
-	} while (os_atomic_load_bool(&data->listen));
-
-	blog(LOG_DEBUG, "Capture thread is about to exit.");
-
-	pthread_exit(NULL);
-	return NULL;
+	}
 }
 
-void *_alsa_reopen(void *attr)
+/* Owns the device: opens it, captures from it, and opens it again when it is missing or lost. */
+void *_alsa_capture_thread(void *attr)
 {
 	struct alsa_data *data = attr;
 	unsigned long timeout = REOPEN_TIMEOUT;
 
-	blog(LOG_DEBUG, "Reopen thread started.");
+	os_set_thread_name("alsa-input: capture");
 
-	os_atomic_set_bool(&data->reopen, true);
+	while (os_event_try(data->abort_event) == EAGAIN) {
+		if (_alsa_open(data)) {
+			_alsa_listen(data);
+			_alsa_close(data);
+			timeout = REOPEN_TIMEOUT;
+		}
 
-	while (os_event_timedwait(data->abort_event, timeout) == ETIMEDOUT) {
-		if (_alsa_open(data))
+		if (os_event_timedwait(data->abort_event, timeout) != ETIMEDOUT)
 			break;
 
-		if (timeout < (REOPEN_TIMEOUT * 5))
+		if (timeout < REOPEN_TIMEOUT * 5)
 			timeout += REOPEN_TIMEOUT;
 	}
 
-	os_atomic_set_bool(&data->reopen, false);
-
-	blog(LOG_DEBUG, "Reopen thread is about to exit.");
-
-	pthread_exit(NULL);
 	return NULL;
 }
 
