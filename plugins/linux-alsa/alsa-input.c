@@ -197,6 +197,7 @@ void alsa_update(void *vptr, obs_data_t *settings)
 	bfree(data->device);
 	data->device = bstrdup(device);
 	data->requested_rate = rate;
+	data->open_failed = false;
 
 #if SHUTDOWN_ON_DEACTIVATE
 	if (data->active)
@@ -509,8 +510,8 @@ void _alsa_listen(struct alsa_data *data)
 
 		if (frames < 0) {
 			int err = snd_pcm_recover(data->handle, (int)frames, 1);
-			/* Capture does not restart by itself in non-blocking mode. */
-			if (err >= 0)
+			/* Capture has to be started again after an overrun, but not after a resume. */
+			if (err >= 0 && snd_pcm_state(data->handle) == SND_PCM_STATE_PREPARED)
 				err = snd_pcm_start(data->handle);
 			if (err < 0) {
 				blog(LOG_WARNING, "Lost '%s': %s", data->device, snd_strerror(err));
