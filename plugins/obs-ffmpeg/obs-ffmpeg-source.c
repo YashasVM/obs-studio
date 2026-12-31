@@ -23,6 +23,9 @@
 #include "obs-ffmpeg-formats.h"
 
 #include <media-playback/media-playback.h>
+#ifdef __linux__
+#include "obs-ffmpeg-vaapi-render.h"
+#endif
 
 #define FF_LOG_S(source, level, format, ...) \
 	blog(level, "[Media Source '%s']: " format, obs_source_get_name(source), ##__VA_ARGS__)
@@ -64,6 +67,9 @@ struct ffmpeg_source {
 	enum obs_media_state state;
 	obs_hotkey_pair_id play_pause_hotkey;
 	obs_hotkey_id stop_hotkey;
+#ifdef __linux__
+	struct obs_ffmpeg_vaapi_render *gpu_render;
+#endif
 };
 
 // Used to safely cancel and join any active reconnect threads
@@ -243,6 +249,24 @@ static void get_frame(void *opaque, struct obs_source_frame *f)
 	obs_source_output_video(s->source, f);
 }
 
+#ifdef __linux__
+static bool accept_hw_frame(void *opaque, const struct AVFrame *hw_frame)
+{
+	struct ffmpeg_source *s = opaque;
+	return obs_ffmpeg_vaapi_render_accepts(s->gpu_render, s->source, hw_frame);
+}
+
+static bool get_hw_frame(void *opaque, struct obs_source_frame *f, struct AVFrame *hw_frame)
+{
+	struct ffmpeg_source *s = opaque;
+	struct obs_async_gpu_frame gpu = {0};
+	if (!obs_ffmpeg_vaapi_render_wrap_frame(s->gpu_render, hw_frame, &gpu))
+		return false;
+	obs_source_output_video_gpu(s->source, f, &gpu);
+	return true;
+}
+#endif
+
 static void preload_frame(void *opaque, struct obs_source_frame *f)
 {
 	struct ffmpeg_source *s = opaque;
@@ -309,6 +333,16 @@ static void ffmpeg_source_open(struct ffmpeg_source *s)
 			.reconnecting = s->reconnecting,
 			.request_preload = s->is_stinger,
 			.full_decode = s->full_decode,
+#ifdef __linux__
+			.vaapi_render_node = (!s->full_decode && obs_ffmpeg_vaapi_render_can_import(s->gpu_render))
+						     ? obs_ffmpeg_vaapi_render_node(s->gpu_render)
+						     : NULL,
+			.v_hw_accept_cb = (!s->full_decode && obs_ffmpeg_vaapi_render_can_import(s->gpu_render))
+						  ? accept_hw_frame
+						  : NULL,
+			.v_hw_cb = (!s->full_decode && obs_ffmpeg_vaapi_render_can_import(s->gpu_render)) ? get_hw_frame
+													  : NULL,
+#endif
 		};
 
 		s->media = media_playback_create(&info);
@@ -360,6 +394,9 @@ static void ffmpeg_source_tick(void *data, float seconds)
 			media_playback_destroy(s->media);
 			s->media = NULL;
 		}
+#ifdef __linux__
+		obs_ffmpeg_vaapi_render_request_clear(s->gpu_render);
+#endif
 
 		s->destroy_media = false;
 
@@ -384,6 +421,9 @@ static void ffmpeg_source_tick(void *data, float seconds)
 			pthread_mutex_unlock(&s->reconnect_mutex);
 		}
 	}
+#ifdef __linux__
+	obs_ffmpeg_vaapi_render_tick(s->gpu_render);
+#endif
 }
 
 #define RIST_PROTO "rist"
@@ -479,6 +519,10 @@ static void ffmpeg_source_update(void *data, obs_data_t *settings)
 		media_playback_destroy(s->media);
 		s->media = NULL;
 	}
+#ifdef __linux__
+	if (should_restart_media)
+		obs_ffmpeg_vaapi_render_reset(s->gpu_render);
+#endif
 
 	/* directly set options if media is playing */
 	if (s->media) {
@@ -628,6 +672,12 @@ static void *ffmpeg_source_create(obs_data_t *settings, obs_source_t *source)
 	proc_handler_add(ph, "void get_duration(out int duration)", get_duration, s);
 	proc_handler_add(ph, "void get_nb_frames(out int num_frames)", get_nb_frames, s);
 
+#ifdef __linux__
+	obs_enter_graphics();
+	s->gpu_render = obs_ffmpeg_vaapi_render_create();
+	obs_leave_graphics();
+#endif
+
 	ffmpeg_source_update(s, settings);
 	return s;
 }
@@ -642,6 +692,16 @@ static void ffmpeg_source_destroy(void *data)
 		obs_hotkey_unregister(s->hotkey);
 	if (s->media)
 		media_playback_destroy(s->media);
+
+#ifdef __linux__
+	if (s->gpu_render) {
+		obs_enter_graphics();
+		obs_ffmpeg_vaapi_render_shutdown_gl(s->gpu_render);
+		obs_leave_graphics();
+		obs_ffmpeg_vaapi_render_release(s->gpu_render);
+		s->gpu_render = NULL;
+	}
+#endif
 
 	pthread_mutex_destroy(&s->reconnect_mutex);
 	os_event_destroy(s->reconnect_stop_event);
@@ -702,6 +762,9 @@ static void ffmpeg_source_stop(void *data)
 	if (s->media) {
 		media_playback_stop(s->media);
 		obs_source_output_video(s->source, NULL);
+#ifdef __linux__
+		obs_ffmpeg_vaapi_render_request_clear(s->gpu_render);
+#endif
 		set_media_state(s, OBS_MEDIA_STATE_STOPPED);
 	}
 }

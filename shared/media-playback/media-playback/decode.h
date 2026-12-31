@@ -77,6 +77,9 @@ extern void mp_decode_clear_packets(struct mp_decode *decode);
 extern void mp_decode_push_packet(struct mp_decode *decode, AVPacket *pkt);
 extern bool mp_decode_next(struct mp_decode *decode);
 extern void mp_decode_flush(struct mp_decode *decode);
+#ifdef __linux__
+extern bool mp_decode_transfer_hw_frame(struct mp_decode *decode);
+#endif
 
 #ifdef __cplusplus
 }

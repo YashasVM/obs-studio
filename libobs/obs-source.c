@@ -748,6 +748,73 @@ static inline void obs_source_frame_decref(struct obs_source_frame *frame)
 		obs_source_frame_destroy(frame);
 }
 
+#ifdef __linux__
+static inline void release_async_gpu_frame(struct obs_async_gpu_frame *gpu)
+{
+	if (gpu->release)
+		gpu->release(gpu->data);
+	memset(gpu, 0, sizeof(*gpu));
+}
+
+static bool source_has_async_video_filter(const struct obs_source *source)
+{
+	bool has_filter = false;
+	pthread_mutex_t *mutex = (pthread_mutex_t *)&source->filter_mutex;
+
+	pthread_mutex_lock(mutex);
+	for (size_t i = 0; i < source->filters.num; i++) {
+		struct obs_source *filter = source->filters.array[i];
+		if (filter->enabled && filter->context.data && filter->info.filter_video) {
+			has_filter = true;
+			break;
+		}
+	}
+	pthread_mutex_unlock(mutex);
+
+	return has_filter;
+}
+
+static struct async_frame *find_async_cache_entry(struct obs_source *source, const struct obs_source_frame *frame)
+{
+	if (!frame)
+		return NULL;
+	for (size_t i = 0; i < source->async_cache.num; i++) {
+		if (source->async_cache.array[i].frame == frame)
+			return &source->async_cache.array[i];
+	}
+	return NULL;
+}
+
+static bool materialize_gpu_frame_data(struct obs_source_frame *frame, struct obs_async_gpu_frame *gpu)
+{
+	if (!gpu || !gpu->data)
+		return true;
+
+	bool ok = false;
+	if (gpu->materialize) {
+		if (!frame->data[0])
+			obs_source_frame_init(frame, frame->format, frame->width, frame->height);
+		if (frame->data[0])
+			ok = gpu->materialize(gpu->data, frame);
+	}
+	release_async_gpu_frame(gpu);
+	return ok;
+}
+
+static void materialize_async_frame_locked(struct obs_source *source, struct obs_source_frame **ref_frame)
+{
+	struct obs_source_frame *frame = *ref_frame;
+	struct async_frame *af = find_async_cache_entry(source, frame);
+	if (!af || !af->gpu.data)
+		return;
+
+	if (!materialize_gpu_frame_data(frame, &af->gpu)) {
+		remove_async_frame(source, frame);
+		*ref_frame = NULL;
+	}
+}
+#endif
+
 static bool obs_source_filter_remove_refless(obs_source_t *source, obs_source_t *filter);
 static void obs_source_destroy_defer(struct obs_source *source);
 
@@ -834,8 +901,12 @@ static void obs_source_destroy_defer(struct obs_source *source)
 	obs_hotkey_pair_unregister(source->mute_unmute_key);
 	obs_hotkey_pair_unregister(source->monitor_on_off_key);
 
-	for (i = 0; i < source->async_cache.num; i++)
+	for (i = 0; i < source->async_cache.num; i++) {
+#ifdef __linux__
+		release_async_gpu_frame(&source->async_cache.array[i].gpu);
+#endif
 		obs_source_frame_decref(source->async_cache.array[i].frame);
+	}
 
 	gs_enter_context(obs->video.graphics);
 	if (source->async_texrender)
@@ -1392,6 +1463,15 @@ static void async_tick(obs_source_t *source)
 	}
 
 	source->last_sys_timestamp = sys_time;
+
+#ifdef __linux__
+	if (deinterlacing_enabled(source)) {
+		materialize_async_frame_locked(source, &source->prev_async_frame);
+		materialize_async_frame_locked(source, &source->cur_async_frame);
+	} else if (source->cur_async_frame && source_has_async_video_filter(source)) {
+		materialize_async_frame_locked(source, &source->cur_async_frame);
+	}
+#endif
 
 	if (deinterlacing_enabled(source))
 		filter_frame(source, &source->prev_async_frame);
@@ -2398,20 +2478,69 @@ static inline void set_eparam(gs_effect_t *effect, const char *name, float val)
 	gs_effect_set_float(param, val);
 }
 
-static bool update_async_texrender(struct obs_source *source, const struct obs_source_frame *frame,
-				   gs_texture_t *tex[MAX_AV_PLANES], gs_texrender_t *texrender)
+static bool update_async_texrender_internal(struct obs_source *source, const struct obs_source_frame *frame,
+					    gs_texture_t *tex[MAX_AV_PLANES], gs_texrender_t *texrender
+#ifdef __linux__
+					    ,
+					    struct obs_async_gpu_frame *gpu
+#endif
+)
 {
 	GS_DEBUG_MARKER_BEGIN(GS_DEBUG_COLOR_CONVERT_FORMAT, "Convert Format");
-
-	gs_texrender_reset(texrender);
-
-	upload_raw_frame(tex, frame);
 
 	uint32_t cx = source->async_width;
 	uint32_t cy = source->async_height;
 
 	const char *tech_name = select_conversion_technique(frame->format, frame->full_range, frame->trc);
 	struct obs_conversion_effect *cache = &obs->video.conversion;
+	gs_texture_t *const *draw_tex = tex;
+#ifdef __linux__
+	static const char nv12_cropped_tech[] = "NV12_Cropped_Reverse";
+	gs_texture_t *gpu_tex[MAX_AV_PLANES] = {0};
+	uint32_t gpu_w[MAX_AV_PLANES] = {0};
+	uint32_t gpu_h[MAX_AV_PLANES] = {0};
+	bool use_gpu = false;
+	bool use_cropped_uv = false;
+	struct vec2 chroma_uv_scale = {0};
+	struct vec2 chroma_uv_min = {0};
+	struct vec2 chroma_uv_max = {0};
+
+	if (gpu && gpu->data && gpu->acquire_textures && frame->format == VIDEO_FORMAT_NV12 &&
+	    frame->trc != VIDEO_TRC_PQ && frame->trc != VIDEO_TRC_HLG) {
+		const uint32_t half_w = (cx + 1) / 2;
+		const uint32_t half_h = (cy + 1) / 2;
+		if (gpu->acquire_textures(gpu->data, gpu_tex, gpu_w, gpu_h) && gpu_tex[0] && gpu_tex[1] &&
+		    gpu_w[0] >= cx && gpu_h[0] >= cy && gpu_w[1] >= half_w && gpu_h[1] >= half_h) {
+			if (gpu_w[1] != half_w || gpu_h[1] != half_h) {
+				if (cache->chroma_uv_scale && cache->chroma_uv_min && cache->chroma_uv_max) {
+					use_gpu = true;
+					use_cropped_uv = true;
+					tech_name = nv12_cropped_tech;
+					vec2_set(&chroma_uv_scale, (float)half_w / (float)gpu_w[1],
+						 (float)half_h / (float)gpu_h[1]);
+					vec2_set(&chroma_uv_min, 0.5f / (float)gpu_w[1], 0.5f / (float)gpu_h[1]);
+					vec2_set(&chroma_uv_max, ((float)half_w - 0.5f) / (float)gpu_w[1],
+						 ((float)half_h - 0.5f) / (float)gpu_h[1]);
+				}
+			} else {
+				use_gpu = true;
+			}
+		}
+		if (use_gpu) {
+			draw_tex = gpu_tex;
+		} else {
+			if (!materialize_gpu_frame_data((struct obs_source_frame *)frame, gpu)) {
+				GS_DEBUG_MARKER_END();
+				return false;
+			}
+		}
+	} else if (gpu && gpu->data) {
+		if (!materialize_gpu_frame_data((struct obs_source_frame *)frame, gpu)) {
+			GS_DEBUG_MARKER_END();
+			return false;
+		}
+	}
+#endif
 
 	gs_technique_t *tech = NULL;
 	if (tech_name) {
@@ -2429,6 +2558,27 @@ static bool update_async_texrender(struct obs_source *source, const struct obs_s
 		}
 	}
 
+#ifdef __linux__
+	if (use_gpu && !tech) {
+		use_gpu = false;
+		use_cropped_uv = false;
+		draw_tex = tex;
+		tech_name = select_conversion_technique(frame->format, frame->full_range, frame->trc);
+		tech = tech_name ? gs_effect_get_technique(obs->video.conversion_effect, tech_name) : NULL;
+		if (!materialize_gpu_frame_data((struct obs_source_frame *)frame, gpu)) {
+			GS_DEBUG_MARKER_END();
+			return false;
+		}
+	}
+#endif
+
+	gs_texrender_reset(texrender);
+
+#ifdef __linux__
+	if (!use_gpu)
+#endif
+		upload_raw_frame(tex, frame);
+
 	const bool linear = need_linear_output(frame->format);
 
 	const bool success = gs_texrender_begin(texrender, cx, cy);
@@ -2442,20 +2592,27 @@ static bool update_async_texrender(struct obs_source *source, const struct obs_s
 		gs_technique_begin(tech);
 		gs_technique_begin_pass(tech, 0);
 
-		if (tex[0])
-			gs_effect_set_texture(cache->image[0], tex[0]);
-		if (tex[1])
-			gs_effect_set_texture(cache->image[1], tex[1]);
-		if (tex[2])
-			gs_effect_set_texture(cache->image[2], tex[2]);
-		if (tex[3])
-			gs_effect_set_texture(cache->image[3], tex[3]);
+		if (draw_tex[0])
+			gs_effect_set_texture(cache->image[0], draw_tex[0]);
+		if (draw_tex[1])
+			gs_effect_set_texture(cache->image[1], draw_tex[1]);
+		if (draw_tex[2])
+			gs_effect_set_texture(cache->image[2], draw_tex[2]);
+		if (draw_tex[3])
+			gs_effect_set_texture(cache->image[3], draw_tex[3]);
 		gs_effect_set_float(cache->width, (float)cx);
 		gs_effect_set_float(cache->height, (float)cy);
 		gs_effect_set_float(cache->width_d2, (float)cx * 0.5f);
 		gs_effect_set_float(cache->height_d2, (float)cy * 0.5f);
 		gs_effect_set_float(cache->width_x2_i, 0.5f / (float)cx);
 		gs_effect_set_float(cache->height_x2_i, 0.5f / (float)cy);
+#ifdef __linux__
+		if (use_cropped_uv) {
+			gs_effect_set_vec2(cache->chroma_uv_scale, &chroma_uv_scale);
+			gs_effect_set_vec2(cache->chroma_uv_min, &chroma_uv_min);
+			gs_effect_set_vec2(cache->chroma_uv_max, &chroma_uv_max);
+		}
+#endif
 
 		if (frame->trc == VIDEO_TRC_PQ) {
 			gs_effect_set_float(cache->maximum_over_sdr_white_nits,
@@ -2501,10 +2658,26 @@ static bool update_async_texrender(struct obs_source *source, const struct obs_s
 		gs_enable_framebuffer_srgb(previous);
 
 		gs_texrender_end(texrender);
+
+#ifdef __linux__
+		if (use_gpu && gpu->finish_textures)
+			gpu->finish_textures(gpu->data);
+#endif
 	}
 
 	GS_DEBUG_MARKER_END();
 	return success;
+}
+
+static bool update_async_texrender(struct obs_source *source, const struct obs_source_frame *frame,
+				   gs_texture_t *tex[MAX_AV_PLANES], gs_texrender_t *texrender)
+{
+	return update_async_texrender_internal(source, frame, tex, texrender
+#ifdef __linux__
+					       ,
+					       NULL
+#endif
+	);
 }
 
 bool update_async_texture(struct obs_source *source, const struct obs_source_frame *frame, gs_texture_t *tex,
@@ -2581,12 +2754,56 @@ static inline void check_to_swap_bgrx_bgra(obs_source_t *source, struct obs_sour
 	}
 }
 
+#ifdef __linux__
+static bool update_async_textures_gpu(struct obs_source *source, const struct obs_source_frame *frame,
+				      gs_texture_t *tex[MAX_AV_PLANES], gs_texrender_t *texrender,
+				      struct obs_async_gpu_frame *gpu)
+{
+	enum convert_type type;
+
+	source->async_flip = frame->flip;
+	source->async_linear_alpha = (frame->flags & OBS_SOURCE_FRAME_LINEAR_ALPHA) != 0;
+
+	if (source->async_gpu_conversion && texrender)
+		return update_async_texrender_internal(source, frame, tex, texrender, gpu);
+
+	if (gpu && gpu->data && !materialize_gpu_frame_data((struct obs_source_frame *)frame, gpu))
+		return false;
+
+	type = get_convert_type(frame->format, frame->full_range, frame->trc);
+	if (type == CONVERT_NONE) {
+		gs_texture_set_image(tex[0], frame->data[0], frame->linesize[0], false);
+		return true;
+	}
+
+	return false;
+}
+#endif
+
 static void obs_source_update_async_video(obs_source_t *source)
 {
 	if (!source->async_rendered) {
 		source->async_rendered = true;
 
+#ifdef __linux__
+		struct obs_async_gpu_frame gpu = {0};
+		struct obs_source_frame *frame = NULL;
+
+		pthread_mutex_lock(&source->async_mutex);
+		frame = source->cur_async_frame;
+		source->cur_async_frame = NULL;
+		if (frame) {
+			os_atomic_inc_long(&frame->refs);
+			struct async_frame *af = find_async_cache_entry(source, frame);
+			if (af && af->gpu.data) {
+				gpu = af->gpu;
+				memset(&af->gpu, 0, sizeof(af->gpu));
+			}
+		}
+		pthread_mutex_unlock(&source->async_mutex);
+#else
 		struct obs_source_frame *frame = obs_source_get_frame(source);
+#endif
 		if (frame) {
 			check_to_swap_bgrx_bgra(source, frame);
 
@@ -2596,10 +2813,18 @@ static void obs_source_update_async_video(obs_source_t *source)
 			}
 
 			if (source->async_update_texture) {
+#ifdef __linux__
+				update_async_textures_gpu(source, frame, source->async_textures,
+							  source->async_texrender, &gpu);
+#else
 				update_async_textures(source, frame, source->async_textures, source->async_texrender);
+#endif
 				source->async_update_texture = false;
 			}
 
+#ifdef __linux__
+			release_async_gpu_frame(&gpu);
+#endif
 			source->async_last_rendered_ts = frame->timestamp;
 			obs_source_release_frame(source, frame);
 		}
@@ -3443,7 +3668,7 @@ static inline void copy_frame_data_plane(struct obs_source_frame *dst, const str
 	}
 }
 
-static void copy_frame_data(struct obs_source_frame *dst, const struct obs_source_frame *src)
+static void copy_frame_metadata(struct obs_source_frame *dst, const struct obs_source_frame *src)
 {
 	dst->flip = src->flip;
 	dst->flags = src->flags;
@@ -3457,6 +3682,11 @@ static void copy_frame_data(struct obs_source_frame *dst, const struct obs_sourc
 		memcpy(dst->color_range_min, src->color_range_min, size);
 		memcpy(dst->color_range_max, src->color_range_max, size);
 	}
+}
+
+static void copy_frame_data(struct obs_source_frame *dst, const struct obs_source_frame *src)
+{
+	copy_frame_metadata(dst, src);
 
 	switch (src->format) {
 	case VIDEO_FORMAT_I420:
@@ -3544,8 +3774,12 @@ static inline bool async_texture_changed(struct obs_source *source, const struct
 
 static inline void free_async_cache(struct obs_source *source)
 {
-	for (size_t i = 0; i < source->async_cache.num; i++)
+	for (size_t i = 0; i < source->async_cache.num; i++) {
+#ifdef __linux__
+		release_async_gpu_frame(&source->async_cache.array[i].gpu);
+#endif
 		obs_source_frame_decref(source->async_cache.array[i].frame);
+	}
 
 	da_resize(source->async_cache, 0);
 	da_resize(source->async_frames, 0);
@@ -3563,6 +3797,9 @@ static void clean_cache(obs_source_t *source)
 		struct async_frame *af = &source->async_cache.array[i - 1];
 		if (!af->used) {
 			if (++af->unused_count == MAX_UNUSED_FRAME_DURATION) {
+#ifdef __linux__
+				release_async_gpu_frame(&af->gpu);
+#endif
 				obs_source_frame_destroy(af->frame);
 				da_erase(source->async_cache, i - 1);
 			}
@@ -3603,6 +3840,9 @@ static inline struct obs_source_frame *cache_video(struct obs_source *source, co
 			new_frame->format = format;
 			af->used = true;
 			af->unused_count = 0;
+#ifdef __linux__
+			release_async_gpu_frame(&af->gpu);
+#endif
 			break;
 		}
 	}
@@ -3610,7 +3850,7 @@ static inline struct obs_source_frame *cache_video(struct obs_source *source, co
 	clean_cache(source);
 
 	if (!new_frame) {
-		struct async_frame new_af;
+		struct async_frame new_af = {0};
 
 		new_frame = obs_source_frame_create(format, frame->width, frame->height);
 		new_af.frame = new_frame;
@@ -3620,6 +3860,11 @@ static inline struct obs_source_frame *cache_video(struct obs_source *source, co
 
 		da_push_back(source->async_cache, &new_af);
 	}
+#ifdef __linux__
+	else if (!new_frame->data[0]) {
+		obs_source_frame_init(new_frame, format, frame->width, frame->height);
+	}
+#endif
 
 	os_atomic_inc_long(&new_frame->refs);
 
@@ -3710,6 +3955,115 @@ void obs_source_output_video2(obs_source_t *source, const struct obs_source_fram
 
 	obs_source_output_video_internal(source, &new_frame);
 }
+
+#ifdef __linux__
+bool obs_source_async_needs_cpu_frames(const obs_source_t *source)
+{
+	if (!obs_source_valid(source, "obs_source_async_needs_cpu_frames"))
+		return true;
+	if (source->deinterlace_mode != OBS_DEINTERLACE_MODE_DISABLE)
+		return true;
+	return source_has_async_video_filter(source);
+}
+
+void obs_source_output_video_gpu(obs_source_t *source, const struct obs_source_frame *frame,
+				 const struct obs_async_gpu_frame *gpu)
+{
+	struct obs_async_gpu_frame owned = {0};
+	if (gpu)
+		owned = *gpu;
+
+	if (!obs_source_valid(source, "obs_source_output_video_gpu") || destroying(source)) {
+		release_async_gpu_frame(&owned);
+		return;
+	}
+
+	if (!frame) {
+		release_async_gpu_frame(&owned);
+		obs_source_output_video_internal(source, NULL);
+		return;
+	}
+
+	if (!owned.data || !owned.acquire_textures || !owned.release) {
+		release_async_gpu_frame(&owned);
+		obs_source_output_video(source, frame);
+		return;
+	}
+
+	struct obs_source_frame new_frame = *frame;
+	new_frame.full_range = format_is_yuv(frame->format) ? new_frame.full_range : true;
+
+	source_profiler_async_frame_received(source);
+
+	pthread_mutex_lock(&source->async_mutex);
+
+	if (source->async_frames.num >= MAX_ASYNC_FRAMES) {
+		free_async_cache(source);
+		source->last_frame_ts = 0;
+		pthread_mutex_unlock(&source->async_mutex);
+		release_async_gpu_frame(&owned);
+		return;
+	}
+
+	if (async_texture_changed(source, &new_frame)) {
+		free_async_cache(source);
+		source->async_cache_width = new_frame.width;
+		source->async_cache_height = new_frame.height;
+	}
+
+	const enum video_format format = new_frame.format;
+	source->async_cache_format = format;
+	source->async_cache_full_range = new_frame.full_range;
+	source->async_cache_trc = new_frame.trc;
+
+	struct async_frame *slot = NULL;
+	for (size_t i = 0; i < source->async_cache.num; i++) {
+		struct async_frame *af = &source->async_cache.array[i];
+		if (!af->used) {
+			slot = af;
+			slot->frame->format = format;
+			slot->used = true;
+			slot->unused_count = 0;
+			release_async_gpu_frame(&slot->gpu);
+			break;
+		}
+	}
+
+	if (!slot) {
+		clean_cache(source);
+
+		struct async_frame new_af = {0};
+		struct obs_source_frame *cached = bzalloc(sizeof(*cached));
+		cached->format = format;
+		cached->width = new_frame.width;
+		cached->height = new_frame.height;
+		cached->refs = 1;
+		new_af.frame = cached;
+		new_af.used = true;
+
+		slot = da_push_back_new(source->async_cache);
+		*slot = new_af;
+	} else {
+		/* Avoid running clean_cache before using slot pointer, which could reallocate/shift array. */
+		struct obs_source_frame *cached = slot->frame;
+		copy_frame_metadata(cached, &new_frame);
+		slot->gpu = owned;
+		clean_cache(source);
+		da_push_back(source->async_frames, &cached);
+		source->async_active = true;
+		pthread_mutex_unlock(&source->async_mutex);
+		return;
+	}
+
+	struct obs_source_frame *cached = slot->frame;
+	copy_frame_metadata(cached, &new_frame);
+	slot->gpu = owned;
+	da_push_back(source->async_frames, &cached);
+	source->async_active = true;
+
+	pthread_mutex_unlock(&source->async_mutex);
+}
+#endif
 
 void obs_source_set_async_rotation(obs_source_t *source, long rotation)
 {
@@ -4147,6 +4501,9 @@ void remove_async_frame(obs_source_t *source, struct obs_source_frame *frame)
 
 		if (f->frame == frame) {
 			f->used = false;
+#ifdef __linux__
+			release_async_gpu_frame(&f->gpu);
+#endif
 			break;
 		}
 	}
@@ -4274,6 +4631,10 @@ struct obs_source_frame *obs_source_get_frame(obs_source_t *source)
 		return NULL;
 
 	pthread_mutex_lock(&source->async_mutex);
+
+#ifdef __linux__
+	materialize_async_frame_locked(source, &source->cur_async_frame);
+#endif
 
 	frame = source->cur_async_frame;
 	source->cur_async_frame = NULL;

@@ -1450,6 +1450,21 @@ EXPORT void obs_source_draw(gs_texture_t *image, int x, int y, uint32_t cx, uint
 EXPORT void obs_source_output_video(obs_source_t *source, const struct obs_source_frame *frame);
 EXPORT void obs_source_output_video2(obs_source_t *source, const struct obs_source_frame2 *frame);
 
+#ifdef __linux__
+struct obs_async_gpu_frame {
+	void *data;
+	bool (*acquire_textures)(void *data, gs_texture_t *tex[MAX_AV_PLANES], uint32_t tex_width[MAX_AV_PLANES],
+				 uint32_t tex_height[MAX_AV_PLANES]);
+	void (*finish_textures)(void *data);
+	bool (*materialize)(void *data, struct obs_source_frame *frame);
+	void (*release)(void *data);
+};
+
+EXPORT void obs_source_output_video_gpu(obs_source_t *source, const struct obs_source_frame *frame,
+					const struct obs_async_gpu_frame *gpu);
+EXPORT bool obs_source_async_needs_cpu_frames(const obs_source_t *source);
+#endif
+
 EXPORT void obs_source_set_async_rotation(obs_source_t *source, long rotation);
 
 EXPORT void obs_source_output_cea708(obs_source_t *source, const struct obs_source_cea_708 *captions);

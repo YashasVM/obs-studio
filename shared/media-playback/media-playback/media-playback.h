@@ -24,6 +24,11 @@ typedef struct media_playback media_playback_t;
 typedef void (*mp_video_cb)(void *opaque, struct obs_source_frame *frame);
 typedef void (*mp_audio_cb)(void *opaque, struct obs_source_audio *audio);
 typedef void (*mp_stop_cb)(void *opaque);
+#ifdef __linux__
+struct AVFrame;
+typedef bool (*mp_video_hw_accept_cb)(void *opaque, const struct AVFrame *hw_frame);
+typedef bool (*mp_video_hw_cb)(void *opaque, struct obs_source_frame *frame, struct AVFrame *hw_frame);
+#endif
 
 struct mp_media_info {
 	void *opaque;
@@ -46,6 +51,11 @@ struct mp_media_info {
 	bool reconnecting;
 	bool request_preload;
 	bool full_decode;
+#ifdef __linux__
+	const char *vaapi_render_node;
+	mp_video_hw_accept_cb v_hw_accept_cb;
+	mp_video_hw_cb v_hw_cb;
+#endif
 };
 
 extern media_playback_t *media_playback_create(const struct mp_media_info *info);

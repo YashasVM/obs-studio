@@ -506,6 +506,11 @@ static void init_conversion_effect_params(struct obs_core_video *video)
 	params->width_i = gs_effect_get_param_by_name(effect, "width_i");
 	params->height_i = gs_effect_get_param_by_name(effect, "height_i");
 	params->sdr_white_nits_over_maximum = gs_effect_get_param_by_name(effect, "sdr_white_nits_over_maximum");
+#ifdef __linux__
+	params->chroma_uv_scale = gs_effect_get_param_by_name(effect, "chroma_uv_scale");
+	params->chroma_uv_min = gs_effect_get_param_by_name(effect, "chroma_uv_min");
+	params->chroma_uv_max = gs_effect_get_param_by_name(effect, "chroma_uv_max");
+#endif
 }
 
 static int obs_init_graphics(struct obs_video_info *ovi)

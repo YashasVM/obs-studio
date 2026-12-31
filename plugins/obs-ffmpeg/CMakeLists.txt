@@ -73,6 +73,12 @@ target_link_libraries(
     $<$<BOOL:${ENABLE_NEW_MPEGTS_OUTPUT}>:Libsrt::Libsrt>
 )
 
+if(OS_LINUX)
+  find_package(OpenGL REQUIRED)
+  target_sources(obs-ffmpeg PRIVATE obs-ffmpeg-vaapi-render.c obs-ffmpeg-vaapi-render.h)
+  target_link_libraries(obs-ffmpeg PRIVATE OpenGL::GL)
+endif()
+
 if(OS_WINDOWS)
   if(CMAKE_VS_PLATFORM_NAME STREQUAL x64)
     target_sources(obs-ffmpeg PRIVATE texture-amf-opts.hpp texture-amf.cpp)

@@ -47,6 +47,11 @@ struct mp_media {
 	mp_video_cb v_cb;
 	mp_audio_cb a_cb;
 	void *opaque;
+#ifdef __linux__
+	char *vaapi_render_node;
+	mp_video_hw_accept_cb v_hw_accept_cb;
+	mp_video_hw_cb v_hw_cb;
+#endif
 
 	char *path;
 	char *format_name;

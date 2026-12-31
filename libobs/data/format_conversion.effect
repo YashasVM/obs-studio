@@ -36,6 +36,9 @@ uniform float4    color_vec1;
 uniform float4    color_vec2;
 uniform float3    color_range_min = {0.0, 0.0, 0.0};
 uniform float3    color_range_max = {1.0, 1.0, 1.0};
+uniform float2    chroma_uv_scale = {1.0, 1.0};
+uniform float2    chroma_uv_min = {0.0, 0.0};
+uniform float2    chroma_uv_max = {1.0, 1.0};
 
 uniform texture2d image;
 uniform texture2d image1;
@@ -822,6 +825,16 @@ float3 PSNV12_Reverse(VertTexPos frag_in) : TARGET
 {
 	float y = image.Load(int3(frag_in.pos.xy, 0)).x;
 	float2 cbcr = image1.Sample(def_sampler, frag_in.uv).xy;
+	float3 yuv = float3(y, cbcr);
+	float3 rgb = YUV_to_RGB(yuv);
+	return rgb;
+}
+
+float3 PSNV12_Cropped_Reverse(VertTexPos frag_in) : TARGET
+{
+	float y = image.Load(int3(frag_in.pos.xy, 0)).x;
+	float2 uv = clamp(frag_in.uv * chroma_uv_scale, chroma_uv_min, chroma_uv_max);
+	float2 cbcr = image1.Sample(def_sampler, uv).xy;
 	float3 yuv = float3(y, cbcr);
 	float3 rgb = YUV_to_RGB(yuv);
 	return rgb;
@@ -1621,6 +1634,15 @@ technique NV12_Reverse
 	{
 		vertex_shader = VS420Left_Reverse(id);
 		pixel_shader  = PSNV12_Reverse(frag_in);
+	}
+}
+
+technique NV12_Cropped_Reverse
+{
+	pass
+	{
+		vertex_shader = VS420Left_Reverse(id);
+		pixel_shader  = PSNV12_Cropped_Reverse(frag_in);
 	}
 }
 

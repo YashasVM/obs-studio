@@ -409,6 +409,11 @@ struct obs_conversion_effect {
 	gs_eparam_t *color_vec2;
 	gs_eparam_t *color_range_min;
 	gs_eparam_t *color_range_max;
+#ifdef __linux__
+	gs_eparam_t *chroma_uv_scale;
+	gs_eparam_t *chroma_uv_min;
+	gs_eparam_t *chroma_uv_max;
+#endif
 	struct {
 		const char *name;
 		gs_technique_t *tech;
@@ -789,6 +794,9 @@ struct async_frame {
 	struct obs_source_frame *frame;
 	long unused_count;
 	bool used;
+#ifdef __linux__
+	struct obs_async_gpu_frame gpu;
+#endif
 };
 
 enum audio_action_type {
