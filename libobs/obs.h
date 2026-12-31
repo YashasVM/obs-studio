@@ -1457,6 +1457,8 @@ struct obs_async_gpu_frame {
 				 uint32_t tex_height[MAX_AV_PLANES]);
 	void (*finish_textures)(void *data);
 	bool (*materialize)(void *data, struct obs_source_frame *frame);
+	/* May be called with source->async_mutex held and from any thread;
+	 * must not enter graphics or call back into the source. */
 	void (*release)(void *data);
 };
 

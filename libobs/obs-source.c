@@ -1468,8 +1468,6 @@ static void async_tick(obs_source_t *source)
 	if (deinterlacing_enabled(source)) {
 		materialize_async_frame_locked(source, &source->prev_async_frame);
 		materialize_async_frame_locked(source, &source->cur_async_frame);
-	} else if (source->cur_async_frame && source_has_async_video_filter(source)) {
-		materialize_async_frame_locked(source, &source->cur_async_frame);
 	}
 #endif
 
@@ -3626,6 +3624,9 @@ obs_data_t *obs_source_get_settings(const obs_source_t *source)
 struct obs_source_frame *filter_async_video(obs_source_t *source, struct obs_source_frame *in)
 {
 	size_t i;
+#ifdef __linux__
+	bool materialized = false;
+#endif
 
 	pthread_mutex_lock(&source->filter_mutex);
 
@@ -3636,6 +3637,17 @@ struct obs_source_frame *filter_async_video(obs_source_t *source, struct obs_sou
 			continue;
 
 		if (filter->context.data && filter->info.filter_video) {
+#ifdef __linux__
+			if (!materialized) {
+				materialized = true;
+				struct obs_source_frame *orig = in;
+				materialize_async_frame_locked(source, &in);
+				if (!in) {
+					obs_source_frame_decref(orig);
+					break;
+				}
+			}
+#endif
 			in = filter->info.filter_video(filter->context.data, in);
 			if (!in)
 				break;
@@ -3984,9 +3996,10 @@ void obs_source_output_video_gpu(obs_source_t *source, const struct obs_source_f
 		return;
 	}
 
-	if (!owned.data || !owned.acquire_textures || !owned.release) {
+	if (!owned.data || !owned.acquire_textures || !owned.finish_textures || !owned.release) {
 		release_async_gpu_frame(&owned);
-		obs_source_output_video(source, frame);
+		if (frame->data[0])
+			obs_source_output_video(source, frame);
 		return;
 	}
 

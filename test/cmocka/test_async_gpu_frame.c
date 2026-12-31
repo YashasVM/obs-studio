@@ -150,13 +150,23 @@ static void dummy_filter_destroy(void *data)
 	bfree(data);
 }
 
+static volatile long g_filter_frames_seen = 0;
+static volatile long g_filter_null_pixels = 0;
+static volatile long g_filter_last_y = -1;
+static volatile long g_filter_last_uv = -1;
+
 static struct obs_source_frame *dummy_filter_video(void *data, struct obs_source_frame *frame)
 {
 	struct test_filter_ctx *ctx = data;
 	ctx->frames_seen++;
+	os_atomic_inc_long(&g_filter_frames_seen);
 	if (frame && frame->data[0] && frame->data[1]) {
 		ctx->first_y = frame->data[0][0];
 		ctx->first_uv = frame->data[1][0];
+		os_atomic_set_long(&g_filter_last_y, frame->data[0][0]);
+		os_atomic_set_long(&g_filter_last_uv, frame->data[1][0]);
+	} else {
+		os_atomic_inc_long(&g_filter_null_pixels);
 	}
 	return frame;
 }
@@ -266,6 +276,13 @@ static void test_gpu_frame_release_on_clear_and_overflow(void **state)
 	obs_source_output_video_gpu(src, NULL, &g1);
 	assert_int_equal(st.live_frames, 0);
 
+	/* Missing finish_textures must be rejected and still release ownership without crashing. */
+	meta = make_nv12_meta(64, 64, 2000000);
+	struct obs_async_gpu_frame g_nofin = make_gpu_frame(&st, 12, 22);
+	g_nofin.finish_textures = NULL;
+	obs_source_output_video_gpu(src, &meta, &g_nofin);
+	assert_int_equal(st.live_frames, 0);
+
 	/* Push 5 frames, then clear with NULL. */
 	for (uint64_t i = 0; i < 5; i++) {
 		meta = make_nv12_meta(64, 64, (i + 1) * 33000000ULL);
@@ -351,18 +368,37 @@ static void test_gpu_frame_materialize_with_video_thread(void **state)
 	assert_non_null(src);
 	obs_source_set_async_unbuffered(src, true);
 
-	/* Attach CPU async filter AFTER queuing a GPU frame, verify video thread materializes before filter_video. */
+	/* Attach CPU async filter disabled first: must NOT materialize while disabled. */
+	os_atomic_set_long(&g_filter_frames_seen, 0);
+	os_atomic_set_long(&g_filter_null_pixels, 0);
+	os_atomic_set_long(&g_filter_last_y, -1);
+	os_atomic_set_long(&g_filter_last_uv, -1);
+
 	obs_source_t *cpu_f = obs_source_create_private("test_async_cpu_filter", "cf_live", NULL);
 	assert_non_null(cpu_f);
+	obs_source_set_enabled(cpu_f, false);
 	obs_source_filter_add(src, cpu_f);
 
 	struct obs_source_frame meta = make_nv12_meta(32, 16, os_gettime_ns());
+	struct obs_async_gpu_frame g_dis = make_gpu_frame(&st, 0x11, 0x22);
+	obs_source_output_video_gpu(src, &meta, &g_dis);
+	os_sleep_ms(60);
+	assert_int_equal(os_atomic_load_long(&st.materialize_calls), 0);
+	assert_int_equal(os_atomic_load_long(&g_filter_frames_seen), 0);
+
+	/* Enable filter and verify dispatch materializes right before filter_video under filter_mutex. */
+	obs_source_set_enabled(cpu_f, true);
+	meta = make_nv12_meta(32, 16, os_gettime_ns() + 1000000ULL);
 	struct obs_async_gpu_frame g = make_gpu_frame(&st, 0x5A, 0xA5);
 	obs_source_output_video_gpu(src, &meta, &g);
 
-	/* Wait for video thread to materialize g (0x5A) before filter_video, then drain it. */
+	/* Wait for video thread to materialize g (0x5A) and deliver valid pixels to filter_video. */
+	assert_true(wait_for_long_at_least(&g_filter_frames_seen, 1, 2000));
 	assert_true(wait_for_long_at_least(&st.materialize_calls, 1, 2000));
-	assert_true(wait_for_long_at_least(&st.release_calls, 1, 2000));
+	assert_true(wait_for_long_at_least(&st.release_calls, 2, 2000));
+	assert_int_equal(os_atomic_load_long(&g_filter_null_pixels), 0);
+	assert_int_equal(os_atomic_load_long(&g_filter_last_y), 0x5A);
+	assert_int_equal(os_atomic_load_long(&g_filter_last_uv), 0xA5);
 	assert_int_equal(st.live_frames, 0);
 
 	struct obs_source_frame *got = obs_source_get_frame(src);
@@ -371,6 +407,20 @@ static void test_gpu_frame_materialize_with_video_thread(void **state)
 		assert_int_equal(got->data[1][0], 0xA5);
 		obs_source_release_frame(src, got);
 	}
+
+	/* If materialize fails inside filter_async_video, filter_video must NOT see NULL/stale pixels. */
+	const long seen_before_fail = os_atomic_load_long(&g_filter_frames_seen);
+	const long mat_before_fail = os_atomic_load_long(&st.materialize_calls);
+	st.fail_materialize = true;
+	meta = make_nv12_meta(32, 16, os_gettime_ns() + 2000000ULL);
+	struct obs_async_gpu_frame g_fail = make_gpu_frame(&st, 0x99, 0x88);
+	obs_source_output_video_gpu(src, &meta, &g_fail);
+	assert_true(wait_for_long_at_least(&st.materialize_calls, mat_before_fail + 1, 2000));
+	os_sleep_ms(50);
+	assert_int_equal(os_atomic_load_long(&g_filter_frames_seen), seen_before_fail);
+	assert_int_equal(os_atomic_load_long(&g_filter_null_pixels), 0);
+	assert_int_equal(st.live_frames, 0);
+	st.fail_materialize = false;
 
 	/* Remove filter, send a regular CPU frame that reuses the cached slot (which started as GPU). */
 	obs_source_filter_remove(src, cpu_f);
@@ -421,7 +471,7 @@ static void test_gpu_frame_materialize_with_video_thread(void **state)
 		os_sleep_ms(5);
 	}
 	assert_non_null(got);
-	assert_int_equal(st.materialize_calls, 2);
+	assert_int_equal(st.materialize_calls, mat_before_fail + 2);
 	assert_int_equal(st.live_frames, 0);
 	assert_non_null(got->data[0]);
 	assert_non_null(got->data[1]);
@@ -829,12 +879,24 @@ static void test_vaapi_frame_eligibility(void **state)
 	assert_false(obs_ffmpeg_vaapi_frame_supported(&f));
 	f.crop_top = 0;
 
-	/* Missing hw_frames_ctx or invalid dims must be rejected. */
+	/* Missing hw_frames_ctx, zero dims, or odd width/height must be rejected. */
 	f.hw_frames_ctx = NULL;
 	assert_false(obs_ffmpeg_vaapi_frame_supported(&f));
 	f.hw_frames_ctx = &buf_ref;
 	f.width = 0;
 	assert_false(obs_ffmpeg_vaapi_frame_supported(&f));
+	f.width = 1919;
+	f.height = 1080;
+	assert_false(obs_ffmpeg_vaapi_frame_supported(&f));
+	f.width = 1920;
+	f.height = 1079;
+	assert_false(obs_ffmpeg_vaapi_frame_supported(&f));
+	f.width = 63;
+	f.height = 63;
+	assert_false(obs_ffmpeg_vaapi_frame_supported(&f));
+	f.width = 1920;
+	f.height = 1080;
+	assert_true(obs_ffmpeg_vaapi_frame_supported(&f));
 }
 #endif
 

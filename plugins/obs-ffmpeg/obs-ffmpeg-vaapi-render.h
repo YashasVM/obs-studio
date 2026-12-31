@@ -11,7 +11,7 @@ static inline bool obs_ffmpeg_vaapi_frame_supported(const AVFrame *frame)
 {
 	if (!frame || frame->format != AV_PIX_FMT_VAAPI)
 		return false;
-	if (frame->width <= 0 || frame->height <= 0)
+	if (frame->width <= 0 || frame->height <= 0 || (frame->width & 1) || (frame->height & 1))
 		return false;
 	if (frame->crop_left != 0 || frame->crop_top != 0)
 		return false;

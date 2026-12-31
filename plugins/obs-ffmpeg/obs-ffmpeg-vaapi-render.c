@@ -38,6 +38,7 @@ struct obs_ffmpeg_vaapi_render {
 	/* Cross-thread state. */
 	volatile long refs;
 	volatile long in_flight;
+	volatile long pending_retired;
 	volatile bool can_import;
 	volatile bool fence_failed;
 	volatile bool clear_pool_requested;
@@ -54,7 +55,6 @@ struct obs_ffmpeg_vaapi_render {
 	AVBufferRef *pool;
 	DARRAY(struct vaapi_surface_cache) surfaces;
 	struct vaapi_retired_frame retired[VAAPI_RETIRED_CAP];
-	size_t pending_retired;
 	bool logged_active;
 	bool logged_sync_error;
 };
@@ -199,8 +199,8 @@ static void free_retired_slot(struct obs_ffmpeg_vaapi_render *render, struct vaa
 	if (slot->frame) {
 		av_frame_free(&slot->frame);
 		os_atomic_dec_long(&render->in_flight);
-		if (render->pending_retired > 0)
-			render->pending_retired--;
+		if (os_atomic_load_long(&render->pending_retired) > 0)
+			os_atomic_dec_long(&render->pending_retired);
 	}
 }
 
@@ -216,7 +216,7 @@ static void recover_fence_failure(struct obs_ffmpeg_vaapi_render *render)
 
 static bool collect_retired(struct obs_ffmpeg_vaapi_render *render)
 {
-	if (!render->pending_retired)
+	if (os_atomic_load_long(&render->pending_retired) <= 0)
 		return true;
 
 	for (size_t i = 0; i < OBS_COUNTOF(render->retired); i++) {
@@ -272,7 +272,7 @@ void obs_ffmpeg_vaapi_render_shutdown_gl(struct obs_ffmpeg_vaapi_render *render)
 	os_atomic_set_bool(&render->shut_down, true);
 	os_atomic_set_bool(&render->can_import, false);
 
-	if (render->pending_retired > 0)
+	if (os_atomic_load_long(&render->pending_retired) > 0)
 		glFinish();
 
 	for (size_t i = 0; i < OBS_COUNTOF(render->retired); i++)
@@ -326,9 +326,6 @@ static bool vaapi_acquire_textures(void *data, gs_texture_t *tex[MAX_AV_PLANES],
 	const AVFrame *frame = vf->av_frame;
 	if (!frame->hw_frames_ctx || !frame->hw_frames_ctx->data)
 		return false;
-
-	if (os_atomic_load_bool(&render->clear_pool_requested))
-		os_atomic_set_bool(&render->clear_pool_requested, false);
 
 	if (!render->pool || render->pool->data != frame->hw_frames_ctx->data) {
 		clear_pool(render);
@@ -407,7 +404,7 @@ static void vaapi_finish_textures(void *data)
 	free_slot->fence = fence;
 	free_slot->frame = vf->av_frame;
 	vf->av_frame = NULL;
-	render->pending_retired++;
+	os_atomic_inc_long(&render->pending_retired);
 }
 
 static bool vaapi_materialize(void *data, struct obs_source_frame *frame)
@@ -528,13 +525,15 @@ void obs_ffmpeg_vaapi_render_tick(struct obs_ffmpeg_vaapi_render *render)
 	if (!render || os_atomic_load_bool(&render->shut_down))
 		return;
 
-	const bool want_clear = os_atomic_load_bool(&render->clear_pool_requested);
-	if (!render->pending_retired && !want_clear)
+	const bool ready_clear = os_atomic_load_bool(&render->clear_pool_requested) &&
+				 os_atomic_load_long(&render->in_flight) <= 0;
+	if (os_atomic_load_long(&render->pending_retired) <= 0 && !ready_clear)
 		return;
 
 	obs_enter_graphics();
 	collect_retired(render);
-	if (os_atomic_load_bool(&render->clear_pool_requested) && !render->pending_retired) {
+	if (os_atomic_load_bool(&render->clear_pool_requested) && os_atomic_load_long(&render->in_flight) <= 0 &&
+	    os_atomic_load_long(&render->pending_retired) <= 0) {
 		clear_pool(render);
 		os_atomic_set_bool(&render->clear_pool_requested, false);
 	}
