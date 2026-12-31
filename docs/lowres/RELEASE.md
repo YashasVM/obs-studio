@@ -1,4 +1,4 @@
-# OBS Studio Low-Resource `33.0.1-lowres.1` (Ubuntu 26.04)
+# OBS Studio Low-Resource `33.0.1-lowres.3` (Ubuntu 26.04)
 
 > **Target workload:** Ubuntu 26.04 x86_64 (X11/EGL) on low-power hardware
 > (reference machine `t3os-1`: AMD A4-9125, Radeon R3, 7 GB RAM), streaming
@@ -38,11 +38,30 @@ preserving `libobs` 33.0.1 ABI so existing plugins continue to load):
   different build of the SRT library, which corrupted memory and crashed OBS on
   exit after an SRT source such as OpenStream had been used. This package loads
   only one.
+- **Background videos without copying (`libobs`, `obs-ffmpeg`)** (#7): A Media
+  Source with hardware decoding on now hands its picture straight to the GPU
+  through VAAPI. Scenes need no changes. HDR, transparent video, deinterlacing
+  and async filters still use the copied picture.
+- **HDMI capture recovery (`linux-v4l2`, `linux-alsa`)** (#6): Hardware decoding
+  restarts after damaged frames instead of staying on the CPU. Sound returns
+  after the capture stick is unplugged and plugged back in, and OBS no longer
+  hangs on exit when the sound device is missing.
 - **Side-by-side Ubuntu 26.04 packaging:** Installs under `/opt/obs-studio-lowres`
   as package `obs-studio-lowres` with launcher `obs-lowres`, a separate desktop
-  entry, and version string `33.0.1-lowres.1` in About and logs.
+  entry, and version string `33.0.1-lowres.3` in About and logs.
 
 ### Measured on the reference machine (`t3os-1`)
+
+**Looping 1080p30 background video** (new in this version, three 60-second runs):
+
+| | Without #7 | With #7 |
+|---|---:|---:|
+| OBS CPU, average | 32–33% | 8% |
+| GPU busy | 65% | 56% |
+| Skipped frames | 0 | 0 |
+
+The figures below were measured with the unreleased `33.0.1-lowres.1` build and
+were not repeated for this version.
 
 1080p30, AMD VAAPI H.264. CPU is a percentage of one core; the machine has two,
 so its total is 200%.
@@ -72,7 +91,7 @@ three seconds.
 
 ### Option 1: `.deb` package (recommended, installs alongside distro `obs-studio`)
 
-1. Download `obs-studio-lowres_33.0.1-lowres.1_ubuntu26.04_amd64.deb` and
+1. Download `obs-studio-lowres_33.0.1-lowres.3_ubuntu26.04_amd64.deb` and
    `SHA256SUMS` from the release assets and verify the checksum:
 
    ```bash
@@ -84,7 +103,7 @@ three seconds.
 
    ```bash
    sudo apt update
-   sudo apt install ./obs-studio-lowres_33.0.1-lowres.1_ubuntu26.04_amd64.deb
+   sudo apt install ./obs-studio-lowres_33.0.1-lowres.3_ubuntu26.04_amd64.deb
    ```
 
 3. Launch from the terminal or application menu:
@@ -97,15 +116,15 @@ three seconds.
 
    Or select **OBS Studio (Low-Resource)** from your desktop launcher.
    Verify the build version with `obs-lowres --version` (prints
-   `OBS Studio - 33.0.1-lowres.1`) or **Help > About**.
+   `OBS Studio - 33.0.1-lowres.3`) or **Help > About**.
 
 ### Option 2: Portable `.tar.zst` archive
 
 1. Verify `SHA256SUMS`, then extract anywhere:
 
    ```bash
-   tar --zstd -xf obs-studio-lowres_33.0.1-lowres.1_ubuntu26.04_amd64.tar.zst
-   cd obs-studio-lowres-33.0.1-lowres.1-ubuntu26.04-amd64
+   tar --zstd -xf obs-studio-lowres_33.0.1-lowres.3_ubuntu26.04_amd64.tar.zst
+   cd obs-studio-lowres-33.0.1-lowres.3-ubuntu26.04-amd64
    ./obs-lowres
    ```
 
@@ -191,8 +210,8 @@ OBS's Linux plugin loader (`PluginModuleLoader_Linux`) searches:
   `/usr/lib/x86_64-linux-gnu/obs-plugins/` are not loaded automatically (see
   *Plugins & OpenStream* above).
 - **Hardware validation:** Measured on X11 on one AMD machine, with a simulated
-  capture stick. Real capture sticks, Wayland, and Intel or NVIDIA GPUs have not
-  been tested.
+  capture stick. No measurements exist for real capture sticks, Wayland, or
+  Intel and NVIDIA GPUs.
 - **Ubuntu's own OBS** still loads two SRT libraries and can crash on exit; only
   this package is fixed.
 
