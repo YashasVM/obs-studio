@@ -46,12 +46,23 @@ static void init_hw_decoder(struct mp_decode *d, AVCodecContext *c)
 {
 	enum AVHWDeviceType *priority = hw_priority;
 	AVBufferRef *hw_ctx = NULL;
+	enum AVHWDeviceType selected_type = AV_HWDEVICE_TYPE_NONE;
 
 	while (*priority != AV_HWDEVICE_TYPE_NONE) {
 		if (has_hw_type(d->codec, *priority, &d->hw_format)) {
-			int ret = av_hwdevice_ctx_create(&hw_ctx, *priority, NULL, NULL, 0);
-			if (ret == 0)
+			int ret = -1;
+#ifdef __linux__
+			if (*priority == AV_HWDEVICE_TYPE_VAAPI && d->m->vaapi_render_node &&
+			    *d->m->vaapi_render_node) {
+				ret = av_hwdevice_ctx_create(&hw_ctx, *priority, d->m->vaapi_render_node, NULL, 0);
+			}
+#endif
+			if (ret != 0)
+				ret = av_hwdevice_ctx_create(&hw_ctx, *priority, NULL, NULL, 0);
+			if (ret == 0) {
+				selected_type = *priority;
 				break;
+			}
 		}
 
 		priority++;
@@ -62,6 +73,12 @@ static void init_hw_decoder(struct mp_decode *d, AVCodecContext *c)
 		c->opaque = d;
 		d->hw_ctx = hw_ctx;
 		d->hw = true;
+#ifdef __linux__
+		if (selected_type == AV_HWDEVICE_TYPE_VAAPI && !d->audio && !d->m->full_decode && d->m->v_hw_cb)
+			c->extra_hw_frames = 10;
+#else
+		UNUSED_PARAMETER(selected_type);
+#endif
 	}
 }
 
@@ -298,6 +315,18 @@ static int transfer_hw_frame(struct mp_decode *d)
 	return av_frame_copy_props(sw, hw);
 }
 
+#ifdef __linux__
+bool mp_decode_transfer_hw_frame(struct mp_decode *d)
+{
+	if (!d || !d->hw_frame || !d->sw_frame)
+		return false;
+	if (transfer_hw_frame(d) < 0)
+		return false;
+	d->frame = d->sw_frame;
+	return true;
+}
+#endif
+
 static int decode_packet(struct mp_decode *d, int *got_frame)
 {
 	int ret;
@@ -337,6 +366,14 @@ static int decode_packet(struct mp_decode *d, int *got_frame)
 			d->frame = d->hw_frame;
 			return ret;
 		}
+
+#ifdef __linux__
+		if (!d->audio && !d->m->full_decode && d->m->v_hw_cb && d->m->v_hw_accept_cb &&
+		    d->m->v_hw_accept_cb(d->m->opaque, d->hw_frame)) {
+			d->frame = d->hw_frame;
+			return ret;
+		}
+#endif
 
 		if (transfer_hw_frame(d) < 0) {
 			ret = 0;
@@ -442,6 +479,10 @@ void mp_decode_flush(struct mp_decode *d)
 {
 	avcodec_flush_buffers(d->decoder);
 	mp_decode_clear_packets(d);
+#ifdef __linux__
+	if (d->hw_frame)
+		av_frame_unref(d->hw_frame);
+#endif
 	d->eof = false;
 	d->frame_pts = 0;
 	d->frame_ready = false;

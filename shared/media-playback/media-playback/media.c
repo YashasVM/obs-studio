@@ -294,10 +294,15 @@ bool mp_media_prepare_frames(mp_media_t *m)
 	}
 
 	if (m->has_video && m->v.frame_ready && !m->swscale) {
-		m->scale_format = closest_format(m->v.frame->format);
-		if (m->scale_format != m->v.frame->format) {
-			if (!mp_media_init_scaling(m)) {
-				return false;
+#ifdef __linux__
+		if (m->v.frame->format != AV_PIX_FMT_VAAPI)
+#endif
+		{
+			m->scale_format = closest_format(m->v.frame->format);
+			if (m->scale_format != m->v.frame->format) {
+				if (!mp_media_init_scaling(m)) {
+					return false;
+				}
 			}
 		}
 	}
@@ -398,6 +403,94 @@ void mp_media_next_video(mp_media_t *m, bool preload)
 		     f->width, f->height);
 		return;
 	}
+
+#ifdef __linux__
+	if (f->format == AV_PIX_FMT_VAAPI) {
+		if (!preload && m->v_hw_cb && m->v_hw_accept_cb && m->v_hw_accept_cb(m->opaque, f)) {
+			new_format = VIDEO_FORMAT_NV12;
+			new_space = convert_color_space(f->colorspace, f->color_trc, f->color_primaries);
+			new_range = m->force_range == VIDEO_RANGE_DEFAULT ? convert_color_range(f->color_range)
+									  : m->force_range;
+
+			if (new_format != frame->format || new_space != m->cur_space || new_range != m->cur_range) {
+				bool success;
+
+				frame->format = new_format;
+				frame->full_range = new_range == VIDEO_RANGE_FULL;
+
+				success = video_format_get_parameters_for_format(new_space, new_range, new_format,
+										 frame->color_matrix,
+										 frame->color_range_min,
+										 frame->color_range_max);
+
+				frame->format = new_format;
+				m->cur_space = new_space;
+				m->cur_range = new_range;
+
+				if (!success) {
+					frame->format = VIDEO_FORMAT_NONE;
+					return;
+				}
+			}
+
+			if (frame->format == VIDEO_FORMAT_NONE)
+				return;
+
+			frame->timestamp = m->full_decode
+						   ? d->frame_pts
+						   : (m->base_ts + d->frame_pts - m->start_ts + m->play_sys_ts -
+						      base_sys_ts);
+
+			frame->width = f->width;
+			frame->height = f->height;
+			frame->max_luminance = d->max_luminance;
+			frame->flip = false;
+			frame->flags = m->is_linear_alpha ? OBS_SOURCE_FRAME_LINEAR_ALPHA : 0;
+			switch (f->color_trc) {
+			case AVCOL_TRC_BT709:
+			case AVCOL_TRC_GAMMA22:
+			case AVCOL_TRC_GAMMA28:
+			case AVCOL_TRC_SMPTE170M:
+			case AVCOL_TRC_SMPTE240M:
+			case AVCOL_TRC_IEC61966_2_1:
+				frame->trc = VIDEO_TRC_SRGB;
+				break;
+			case AVCOL_TRC_SMPTE2084:
+				frame->trc = VIDEO_TRC_PQ;
+				break;
+			case AVCOL_TRC_ARIB_STD_B67:
+				frame->trc = VIDEO_TRC_HLG;
+				break;
+			default:
+				frame->trc = VIDEO_TRC_DEFAULT;
+			}
+
+			if (!m->is_local_file && !d->got_first_keyframe) {
+				if (!(f->flags & AV_FRAME_FLAG_KEY))
+					return;
+
+				d->got_first_keyframe = true;
+			}
+
+			for (size_t i = 0; i < MAX_AV_PLANES; i++) {
+				frame->data[i] = NULL;
+				frame->linesize[i] = 0;
+			}
+
+			if (m->v_hw_cb(m->opaque, frame, f))
+				return;
+		}
+
+		if (!mp_decode_transfer_hw_frame(d))
+			return;
+		f = d->frame;
+		if (!m->swscale) {
+			m->scale_format = closest_format(f->format);
+			if (m->scale_format != f->format && !mp_media_init_scaling(m))
+				return;
+		}
+	}
+#endif
 
 	bool flip = false;
 	if (m->swscale) {
@@ -883,6 +976,11 @@ bool mp_media_init(mp_media_t *media, const struct mp_media_info *info)
 	media->ffmpeg_options = info->ffmpeg_options;
 	media->v_seek_cb = info->v_seek_cb;
 	media->v_preload_cb = info->v_preload_cb;
+#ifdef __linux__
+	media->vaapi_render_node = info->vaapi_render_node ? bstrdup(info->vaapi_render_node) : NULL;
+	media->v_hw_accept_cb = info->v_hw_accept_cb;
+	media->v_hw_cb = info->v_hw_cb;
+#endif
 	media->force_range = info->force_range;
 	media->is_linear_alpha = info->is_linear_alpha;
 	media->buffering = info->buffering;
@@ -943,6 +1041,9 @@ void mp_media_free(mp_media_t *media)
 	av_freep(&media->scale_pic[0]);
 	bfree(media->path);
 	bfree(media->format_name);
+#ifdef __linux__
+	bfree(media->vaapi_render_node);
+#endif
 	memset(media, 0, sizeof(*media));
 	pthread_mutex_init_value(&media->mutex);
 }
